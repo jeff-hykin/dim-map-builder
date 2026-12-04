@@ -1443,6 +1443,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dimos-scan-context"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "dimos-voxel-ray-tracing"
 version = "0.1.0"
 source = "git+https://github.com/dimensionalOS/dimos?rev=17fdb6b945da617acc37038297f0caa8b5297fac#17fdb6b945da617acc37038297f0caa8b5297fac"
@@ -2977,6 +2984,7 @@ dependencies = [
  "arrayvec",
  "dim_slam",
  "dimos-recording",
+ "dimos-scan-context",
  "dimos-voxel-ray-tracing",
  "kiddo",
  "kornia-apriltag",

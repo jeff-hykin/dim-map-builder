@@ -82,6 +82,28 @@ pub struct OdometryRecord {
     pub notes: Vec<String>,
 }
 
+/// The GSC premap (crate::premap): what it was made from and how much of each stream it wrote.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PremapRecord {
+    pub at: f64,
+    pub options: crate::premap::PremapOptions,
+    pub cloud_stream: String,
+    pub odometry_stream: String,
+    pub frame: String,
+    pub world_frame: String,
+    pub scans: usize,
+    pub keyframes: usize,
+    pub unplaced: usize,
+    pub odometry_edges: usize,
+    pub loop_edges: usize,
+    pub landmarks: usize,
+    pub max_range_m: f64,
+    /// when the corrected tf it was placed with was made
+    pub tf_at: Option<f64>,
+    pub scan_context_source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineState {
@@ -89,6 +111,8 @@ pub struct PipelineState {
     pub tags: Option<TagsRecord>,
     pub tf: Option<TfRecord>,
     pub global_map: Option<GlobalRecord>,
+    #[serde(default)]
+    pub premap: Option<PremapRecord>,
 }
 
 /// The state of map `map`'s generation: its own stream, or (for a recording written before map names) the flat
