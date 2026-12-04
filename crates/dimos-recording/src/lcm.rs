@@ -412,10 +412,15 @@ pub fn encode_pose_stamped(value: &PoseStamped) -> Vec<u8> {
 
 /// nav_msgs.Odometry with zero covariances and twist.
 pub fn encode_odometry(value: &Odometry) -> Vec<u8> {
+    encode_odometry_with_covariance(value, &[0.0; 36])
+}
+
+/// nav_msgs.Odometry with a pose covariance (6x6 row-major, ROS order x y z rx ry rz) and zero twist.
+pub fn encode_odometry_with_covariance(value: &Odometry, covariance: &[f64; 36]) -> Vec<u8> {
     let mut writer = Writer::new(&ODOMETRY_FINGERPRINT);
     writer.header(&value.header).string(&value.child_frame_id).pose(&value.pose);
-    for _ in 0..36 {
-        writer.f64(0.0);
+    for v in covariance {
+        writer.f64(*v);
     }
     for _ in 0..(6 + 36) {
         writer.f64(0.0);
@@ -627,5 +632,127 @@ mod tests {
         assert_eq!(decode_pose_stamped(&encode_pose_stamped(&pose)).unwrap(), pose);
         let odometry = Odometry { header: Header::at(2.0, "odom"), child_frame_id: "lidar".into(), pose: pose.pose };
         assert_eq!(decode_odometry(&encode_odometry(&odometry)).unwrap(), odometry);
+    }
+}
+
+/// gsc_msgs.LocationConstraint: a location (`to_id`, e.g. `apriltag/21`) seen from `frame_id` at `pose`.
+pub const LOCATION_CONSTRAINT_TYPE: &str = "gsc_msgs.LocationConstraint";
+
+/// dimos's gsc_msgs.LocationConstraint (its own big-endian codec, no LCM fingerprint).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocationConstraint {
+    pub ts: f64,
+    pub to_id: String,
+    pub frame_id: String,
+    pub constraint_instance_id: String,
+    pub pose: Pose,
+    /// 6x6 row-major, GTSAM tangent order [rotation(3), translation(3)]; a negative rotation variance = unknown
+    pub covariance: [f64; 36],
+    pub map_id: String,
+    pub kind: String,
+}
+
+/// `LocationConstraint.lcm_encode` (dimos/msgs/gsc_msgs/LocationConstraint.py), byte for byte.
+pub fn encode_location_constraint(value: &LocationConstraint) -> Vec<u8> {
+    let mut bytes = value.ts.to_be_bytes().to_vec();
+    let text = |bytes: &mut Vec<u8>, text: &str| {
+        bytes.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    };
+    for part in [&value.to_id, &value.frame_id, &value.constraint_instance_id] {
+        text(&mut bytes, part);
+    }
+    for v in value.pose.position.iter().chain(value.pose.orientation.iter()).chain(value.covariance.iter()) {
+        bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    text(&mut bytes, &value.map_id);
+    text(&mut bytes, &value.kind);
+    bytes
+}
+
+pub fn decode_location_constraint(payload: &[u8]) -> Result<LocationConstraint> {
+    let mut at = 0usize;
+    let mut take = move |n: usize| -> Result<&[u8]> {
+        let slice = payload.get(at..at + n).ok_or_else(|| anyhow::anyhow!("LocationConstraint cut short"))?;
+        at += n;
+        Ok(slice)
+    };
+    let f64_at = |b: &[u8]| f64::from_be_bytes(b.try_into().unwrap());
+    let ts = f64_at(take(8)?);
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let n = u32::from_be_bytes(take(4)?.try_into().unwrap()) as usize;
+        texts.push(String::from_utf8(take(n)?.to_vec())?);
+    }
+    let mut numbers = [0.0f64; 43];
+    for v in numbers.iter_mut() {
+        *v = f64_at(take(8)?);
+    }
+    let mut tail = Vec::new();
+    for _ in 0..2 {
+        match take(4) {
+            Ok(b) => {
+                let n = u32::from_be_bytes(b.try_into().unwrap()) as usize;
+                tail.push(String::from_utf8(take(n)?.to_vec())?);
+            }
+            Err(_) => tail.push(String::new()),
+        }
+    }
+    let [to_id, frame_id, constraint_instance_id]: [String; 3] = texts.try_into().unwrap();
+    let [map_id, kind]: [String; 2] = tail.try_into().unwrap();
+    Ok(LocationConstraint {
+        ts,
+        to_id,
+        frame_id,
+        constraint_instance_id,
+        pose: Pose { position: numbers[0..3].try_into().unwrap(), orientation: numbers[3..7].try_into().unwrap() },
+        covariance: numbers[7..43].try_into().unwrap(),
+        map_id,
+        kind,
+    })
+}
+
+#[cfg(test)]
+mod location_constraint_tests {
+    use super::*;
+
+    /// Python's `LocationConstraint(...).lcm_encode().hex()` for the same message (dimos jeff/feat/gsc_closure_candidates).
+    const PYTHON: &str = "41da878b244766cf0000000b617072696c7461672f3231000000036d617000000013617072696c7461672f3231237072656d6170303ff8000000000000c0000000000000003fd0000000000000000000000000000000000000000000003fe6a09e667f3bcd3fe6a09e667f3bcdbff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000bff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000bff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003f647ae147ae147b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003f647ae147ae147b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003f647ae147ae147b00000002763100000008617072696c746167";
+
+    #[test]
+    fn location_constraint_matches_dimos_bytes_and_round_trips() {
+        let mut covariance = [0.0; 36];
+        for (i, v) in [-1.0, -1.0, -1.0, 0.0025, 0.0025, 0.0025].into_iter().enumerate() {
+            covariance[i * 7] = v;
+        }
+        let half = 0.5f64.sqrt();
+        let message = LocationConstraint {
+            ts: 1780362385.11565,
+            to_id: "apriltag/21".into(),
+            frame_id: "map".into(),
+            constraint_instance_id: "apriltag/21#premap0".into(),
+            pose: Pose { position: [1.5, -2.0, 0.25], orientation: [0.0, 0.0, half, half] },
+            covariance,
+            map_id: "v1".into(),
+            kind: "apriltag".into(),
+        };
+        let bytes = encode_location_constraint(&message);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, PYTHON);
+        assert_eq!(decode_location_constraint(&bytes).unwrap(), message);
+    }
+
+    #[test]
+    fn odometry_carries_its_covariance() {
+        let mut covariance = [0.0; 36];
+        covariance[0] = 0.25;
+        covariance[35] = 4.0;
+        let odometry = Odometry { header: Header::at(3.5, "keyframe/0"), child_frame_id: "keyframe/1".into(), pose: Pose { position: [1.0, 0.0, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] } };
+        let bytes = encode_odometry_with_covariance(&odometry, &covariance);
+        assert_eq!(decode_odometry(&bytes).unwrap(), odometry);
+        // the pose covariance follows the pose: header (4 + 4 + 4 + string) + child string + 7 f64s
+        let at = 8 + 12 + 4 + "keyframe/0".len() + 1 + 4 + "keyframe/1".len() + 1 + 56;
+        assert_eq!(f64::from_be_bytes(bytes[at..at + 8].try_into().unwrap()), 0.25);
+        assert_eq!(f64::from_be_bytes(bytes[at + 35 * 8..at + 36 * 8].try_into().unwrap()), 4.0);
     }
 }
