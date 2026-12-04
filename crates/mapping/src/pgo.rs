@@ -79,6 +79,18 @@ struct Factor {
     measured: Iso,
     /// 1/variance for [rx, ry, rz, x, y, z]
     information: Vector6<f64>,
+    is_loop: bool,
+}
+
+/// One factor of the graph, as solved: keyframe `from` ← `to` measured, its information (1/variance for
+/// [rx, ry, rz, x, y, z]) and whether it's a loop closure (else the odometry between consecutive keyframes).
+#[derive(Debug, Clone)]
+pub struct Edge {
+    pub from: usize,
+    pub to: usize,
+    pub measured: Iso,
+    pub information: [f64; 6],
+    pub is_loop: bool,
 }
 
 pub struct Pgo {
@@ -119,9 +131,30 @@ impl Pgo {
         if sensor_points.is_empty() || !self.is_keyframe(&local) {
             return false;
         }
+        let optimized = self.world_correction * local;
+        if self.add_keyframe(ts, local, optimized, sensor_points).is_none() {
+            return false;
+        }
+        self.optimize(20);
+        let last = self.keyframes.last().unwrap();
+        self.world_correction = last.optimized * last.local.inverse();
+        true
+    }
+
+    /// A keyframe placed by someone else (`optimized`, e.g. an earlier solve), made a keyframe whatever its spacing:
+    /// its odometry factor, and a loop factor when the loop search finds one (returned). Nothing is re-solved.
+    pub fn add_placed(&mut self, ts: f64, local: Iso, optimized: Iso, sensor_points: &[[f32; 3]]) -> Option<Loop> {
+        self.add_keyframe(ts, local, optimized, sensor_points)
+    }
+
+    /// Every factor: the odometry between consecutive keyframes and the loop closures, in the order they were added.
+    pub fn edges(&self) -> Vec<Edge> {
+        self.factors.iter().map(|f| Edge { from: f.i, to: f.j, measured: f.measured, information: f.information.into(), is_loop: f.is_loop }).collect()
+    }
+
+    fn add_keyframe(&mut self, ts: f64, local: Iso, optimized: Iso, sensor_points: &[[f32; 3]]) -> Option<Loop> {
         let body = voxel_downsample(sensor_points.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]), self.config.submap_resolution);
         let index = self.keyframes.len();
-        let optimized = self.world_correction * local;
         if index > 0 {
             let last = &self.keyframes[index - 1];
             let c = &self.config;
@@ -137,25 +170,22 @@ impl Pgo {
                     1.0 / c.odom_trans_var_xy,
                     1.0 / c.odom_trans_var_z,
                 ),
+                is_loop: false,
             });
         }
         self.keyframes.push(Keyframe { ts, local, optimized, body });
-        if let Some(found) = self.search_for_loop() {
-            let trans_information = 1.0 / found.score.max(1e-4);
-            let rot_information = 1.0 / self.config.loop_rot_var;
-            self.factors.push(Factor {
-                i: found.target,
-                j: found.source,
-                measured: found.offset,
-                information: Vector6::new(rot_information, rot_information, rot_information, trans_information, trans_information, trans_information),
-            });
-            self.loops.push(found);
-            self.optimize(20);
-            let last = self.keyframes.last().unwrap();
-            self.world_correction = last.optimized * last.local.inverse();
-            return true;
-        }
-        false
+        let found = self.search_for_loop()?;
+        let trans_information = 1.0 / found.score.max(1e-4);
+        let rot_information = 1.0 / self.config.loop_rot_var;
+        self.factors.push(Factor {
+            i: found.target,
+            j: found.source,
+            measured: found.offset,
+            information: Vector6::new(rot_information, rot_information, rot_information, trans_information, trans_information, trans_information),
+            is_loop: true,
+        });
+        self.loops.push(found.clone());
+        Some(found)
     }
 
     fn submap(&self, index: usize, half_range: usize) -> Vec<[f64; 3]> {
