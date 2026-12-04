@@ -1,4 +1,4 @@
-//! The generation steps (README "Generate"): AprilTags from images, a corrected tf tree, the global map. Each runs on
+//! The generation steps (README "Generate"): AprilTags from images, a corrected tf tree, the global map, a GSC premap. Each runs on
 //! its own as a background job with progress, ETA and cancel, and writes into the recording in place (a `.db`'s
 //! streams replaced, an `.mcap` appended to). A step that needs an earlier one which the file doesn't have yet (read
 //! from the file: its streams, its tf and the map's `pipeline` stream) runs that one first, inside the same job.
@@ -12,7 +12,8 @@ use dimos_recording::Recording;
 use mapping::build::{Cancelled, Progress};
 use mapping::correct::{self, CorrectOptions, Quality};
 use mapping::global::GlobalOptions;
-use mapping::pipeline::{self, GlobalRecord, OdometryRecord, PipelineState, TagsRecord, TfRecord};
+use mapping::pipeline::{self, GlobalRecord, OdometryRecord, PipelineState, PremapRecord, TagsRecord, TfRecord};
+use mapping::premap::PremapOptions;
 use mapping::dimslam;
 use mapping::tags::{self, TagOptions};
 use serde_json::{json, Value};
@@ -344,7 +345,59 @@ pub fn run_global(data_dir: &Path, path: &Path, map: &str, options: &GlobalOptio
     };
     pipeline::update(path, map, |state| state.global_map = Some(record.clone()))?;
     notes.push(format!("{}: {} points (from {} voxels), {}", pipeline::cloud_stream(dimos_recording::format_of(path)?, map), decimated.len(), result.points.len(), lcm.display()));
+    if let Some(premap) = &options.premap {
+        let r = run_premap(data_dir, path, map, premap, options.tf.as_ref(), share.part(0.98, 1.0, &[]), cancel)?;
+        notes.push(format!("GSC premap: {} keyframes, {} odometry and {} loop edges, {} landmarks", r.keyframes, r.odometry_edges, r.loop_edges, r.landmarks));
+    }
     Ok((result, record, notes))
+}
+
+/// The GSC premap (mapping::premap): (the tf step first when the recording has no corrected tf), GSC's keyframes over
+/// a lidar + odometry placed by it, their pose graph, scan context and the placed AprilTags, written under the map's name.
+pub fn run_premap(data_dir: &Path, path: &Path, map: &str, options: &PremapOptions, tf_options: Option<&CorrectOptions>, share: Share, cancel: &AtomicBool) -> Result<PremapRecord> {
+    let mut share = share;
+    let mut recording = Recording::open(path)?;
+    let mut state = pipeline::read(&recording, map)?;
+    if !has_correction(&state, &mapping::frames::tf_tree(&recording)?) {
+        drop(recording);
+        let tf_options = tf_options.cloned().or_else(|| state.tf.as_ref().map(|t| t.options.clone())).unwrap_or_else(|| default_correction(path, map));
+        state.tf = Some(run_tf(data_dir, path, map, &tf_options, None, false, share.part(0.0, 0.6, &[]), cancel)?);
+        share = share.part(0.6, 1.0, &[]);
+        recording = Recording::open(path)?;
+    }
+    let tf = state.tf.as_ref().context("no tf correction")?;
+    let mut options = options.clone();
+    if options.cloud_stream.is_empty() {
+        options.cloud_stream = tf.plan.cloud_stream.clone();
+    }
+    let tree = mapping::frames::tf_tree(&recording)?;
+    let computing = share.part(0.0, 0.95, &[0.7, 0.3]);
+    let premap = mapping::premap::compute(&recording, &tree, &tf.plan.grandparent, map, &options, &tf.options.pgo, tf.options.tf_tolerance, &mut |p| computing.send(p), cancel)?;
+    drop(recording);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(anyhow::anyhow!(Cancelled));
+    }
+    share.send(Progress { overall: Some(0.97), stage: "Writing the GSC premap into the recording".into(), stage_index: 0, stage_count: 1, done: 0, total: 1, note: format!("{} keyframes", premap.keyframes.len()) });
+    mapping::premap::write(path, map, &premap, &options, generation())?;
+    let record = PremapRecord {
+        at: now_seconds(),
+        options,
+        cloud_stream: premap.cloud_stream.clone(),
+        odometry_stream: premap.odometry_stream.clone(),
+        frame: premap.frame.clone(),
+        world_frame: premap.world_frame.clone(),
+        scans: premap.scans,
+        keyframes: premap.keyframes.len(),
+        unplaced: premap.unplaced,
+        odometry_edges: premap.edges.iter().filter(|e| !e.is_loop).count(),
+        loop_edges: premap.edges.iter().filter(|e| e.is_loop).count(),
+        landmarks: premap.landmarks.len(),
+        max_range_m: premap.max_range_m,
+        tf_at: Some(tf.at),
+        scan_context_source: mapping::premap::SCAN_CONTEXT_SOURCE.to_string(),
+    };
+    pipeline::update(path, map, |state| state.premap = Some(record.clone()))?;
+    Ok(record)
 }
 
 /// The tf correction's defaults for this recording: tags when it has them or a camera to find them in, gated the way
@@ -444,6 +497,13 @@ pub fn status(data_dir: &Path, path: &Path, map: &str) -> Result<Value> {
             "defaults": GlobalOptions::default(),
             "rrdStreams": mapping::rrd::default_streams(&recording)?,
         },
+        "premap": {
+            "present": count(&mapping::names::stream(recording.format(), map, mapping::premap::KEYFRAMES)) > 0,
+            "stale": state.premap.as_ref().is_some_and(|p| p.tf_at.is_some() && state.tf.as_ref().map(|t| t.at) != p.tf_at),
+            "record": state.premap,
+            "defaults": PremapOptions::default(),
+            "odometryStreams": streams.iter().filter(|s| s.type_name == dimos_recording::lcm::ODOMETRY_TYPE && s.count > 0).map(|s| s.name.clone()).collect::<Vec<_>>(),
+        },
     }))
 }
 
@@ -537,6 +597,16 @@ impl App {
                 record.world_frame,
                 pipeline::cloud_stream(dimos_recording::format_of(path)?, map),
                 record.lcm_path
+            ))
+        })
+    }
+
+    pub fn generate_premap(self: &Arc<Self>, id: &str, options: PremapOptions, tf_options: Option<CorrectOptions>) -> Result<Job> {
+        self.pipeline_job(id, "premap", move |app, path, map, share, cancel| {
+            let r = run_premap(&app.store.dir, path, map, &options, tf_options.as_ref(), share, cancel)?;
+            Ok(format!(
+                "GSC premap: {} keyframes of {} ({} + {}, {} the tf couldn't place left out), {} odometry and {} loop edges, {} landmarks, in {}",
+                r.keyframes, r.frame, r.cloud_stream, r.odometry_stream, r.unplaced, r.odometry_edges, r.loop_edges, r.landmarks, r.world_frame
             ))
         })
     }

@@ -75,6 +75,11 @@ const LABELS: Record<string, [string, string]> = {
     rotationWeightMPerRad: ["rotation weight", "m per radian"],
     neighbors: ["outlier neighbors", ""],
     stdRatio: ["outlier std ratio", ""],
+    cloudStream: ["lidar GSC reads", "empty = the tf step's cloud"],
+    odometryStream: ["odometry GSC reads", "empty = the Odometry whose child frame is the cloud's frame"],
+    keyframeDistanceM: ["keyframe every (m)", "GSC: 0.5"],
+    aggregatePoints: ["points per keyframe", "voxels a keyframe's gathered scans reach first (GSC: 2000)"],
+    voxelM: ["gather voxel", "m (GSC: 0.1)"],
 }
 
 function OptionField({ name, value, onChange, disabled }: { name: string; value: unknown; onChange: (value: unknown) => void; disabled?: boolean }) {
@@ -187,6 +192,9 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     /** step 0 (dimSLAM) checked; null = the default (checked when the recording needs it) */
     const [includeOdometry, setIncludeOdometry] = useState<boolean | null>(null)
     const [includeGlobal, setIncludeGlobal] = useState(true)
+    const [premapOptions, setPremapOptions] = useState<Options | null>(null)
+    /** step 4, the GSC premap: opt-in; after the map when both are checked */
+    const [includePremap, setIncludePremap] = useState(false)
     /** a press that would replace the current map, waiting for a yes: Generate's, or the recorded map's */
     const [confirming, setConfirming] = useState<"generate" | "recorded" | null>(null)
     /** with a recorded global_map the steps aren't read until Details opens (it is the map) */
@@ -215,6 +223,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
             global.build = { ...global.build, voxelSize: session.buildOptions.voxelSize }
         }
         setGlobalOptions(global)
+        setPremapOptions(tidy({ ...fresh.premap.defaults, ...(fresh.premap.record?.options ?? {}) }))
     }
     const load = () =>
         session &&
@@ -250,10 +259,11 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
         return null
     }
     const built = session.stage === "map"
-    const ready = status && tagOptions && tfOptions && globalOptions
+    const ready = status && tagOptions && tfOptions && globalOptions && premapOptions
     const setTags = (patch: Options) => setTagOptions({ ...tagOptions, ...patch })
     const setTf = (patch: Options) => setTfOptions({ ...tfOptions, ...patch })
     const setGlobal = (patch: Options) => setGlobalOptions({ ...globalOptions, ...patch })
+    const setPremap = (patch: Options) => setPremapOptions({ ...premapOptions, ...patch })
     const group = (set: (patch: Options) => void, current: Options | null, key: string) => (patch: Options) => set({ [key]: { ...(current?.[key] ?? {}), ...patch } })
 
     const cloud = clouds.find((c) => c.stream === tfOptions?.cloudStream)
@@ -268,6 +278,8 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     const withOdometry = odometryNeeded && (includeOdometry ?? true)
     const withTags = !!tfOptions?.useTags
     const withTf = globalOptions ? !!globalOptions.useCorrectedTf : true
+    // the premap is placed by the corrected tf: without it there's nothing to place it with
+    const withPremap = includePremap && withTf
     // nothing can be corrected before dimSLAM places the scans; fiducials only feed the correction
     const includeOdometryStep = (included: boolean) => {
         setIncludeOdometry(included)
@@ -305,13 +317,17 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
             return
         }
         setConfirming(null)
-        run(api.generateGlobal(session.id, { ...globalOptions, useCorrectedTf: withTf, tf: tfRequest(), tags: tagOptions, estimateOdometry: withOdometry }))
+        run(api.generateGlobal(session.id, { ...globalOptions, useCorrectedTf: withTf, tf: tfRequest(), tags: tagOptions, premap: withPremap ? premapOptions : null, estimateOdometry: withOdometry }))
     }
-    // Generate: the last checked step, which runs the checked ones before it first
-    const nothingChecked = !includeGlobal && !withTf && !withTags && !withOdometry
+    const runPremap = () => run(api.generatePremap(session.id, { ...premapOptions, tf: tfRequest() }))
+    // Generate: the last checked step, which runs the checked ones before it first (the global map runs the premap
+    // after it)
+    const nothingChecked = !includeGlobal && !withPremap && !withTf && !withTags && !withOdometry
     const generate = () => {
         if (includeGlobal) {
             runGlobal()
+        } else if (withPremap) {
+            runPremap()
         } else if (withTf) {
             runTf()
         } else if (withTags) {
@@ -346,6 +362,13 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
             {`${status.tf.record?.plan.grandparent} → ${status.tf.record?.plan.parent} written · ${report?.keyframes ?? 0} keyframes, ${report?.loops ?? 0} loops, ${report?.tagFactors ?? 0} tag factors`}
             {report?.tagSpreadRaw != null && report?.tagSpreadCorrected != null ? ` · tag spread ${report.tagSpreadRaw.toFixed(3)} → ${report.tagSpreadCorrected.toFixed(3)} m` : ""}
             {status.tf.stale ? <> <Badge tone="warn">the tags changed since</Badge></> : null}
+        </>
+        : "not in the recording yet"
+    const premap = status?.premap
+    const premapStatus = premap?.present && premap.record
+        ? <>
+            {`${premap.record.keyframes.toLocaleString()} keyframes of ${premap.record.frame} (${premap.record.cloudStream} + ${premap.record.odometryStream}) in ${premap.record.worldFrame} · ${premap.record.odometryEdges} odometry + ${premap.record.loopEdges} loop edges · ${premap.record.landmarks} tag landmarks · ring range ${premap.record.maxRangeM.toFixed(1)} m · ${when(premap.record.at)}`}
+            {premap.stale ? <> <Badge tone="warn">the tf changed since</Badge></> : null}
         </>
         : "not in the recording yet"
     const globalStatus = status?.globalMap.present
@@ -558,6 +581,22 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                                 {!globalOptions.useCorrectedTf && (
                                     <Checkbox value={globalOptions.build.loopClosure} onChange={(loopClosure: boolean) => setGlobal({ build: { ...globalOptions.build, loopClosure } })} label="without the corrected tf: close loops while building (the classic Generate)" />
                                 )}
+                            </Panel>
+                        </StepCard>
+
+                        <StepCard step="premap" title="GSC premap (to relocalize on)" included={withPremap} onInclude={(included: boolean) => {
+                            setIncludePremap(included)
+                            if (included) {
+                                includeTf(true)
+                            }
+                        }} status={premapStatus} running={running} run={runPremap}>
+                            <Text small muted>
+                                What GSC needs to relocalize on this map and keep solving it: its keyframes over one lidar and its odometry (GSC's own rules), each at its corrected pose, their pose graph (odometry and loop edges), GSC's Scan Context per keyframe and the AprilTags as landmarks. {status.tf.corrected ? "Through the corrected tf." : "Add corrected tf runs first: the recording has none yet."}
+                            </Text>
+                            <Fields group={premapOptions} onChange={setPremap} only={["cloudStream", "odometryStream"]} />
+                            <Panel collapsible defaultOpen={false} title="Advanced · keyframes (GSC's defaults)" data-advanced="premap">
+                                <Fields group={premapOptions} onChange={setPremap} only={["keyframeDistanceM", "keyframeRotationDeg", "aggregatePoints", "voxelM"]} />
+                                <Checkbox value={premapOptions.dropReseenPoints} onChange={(dropReseenPoints: boolean) => setPremap({ dropReseenPoints })} data-option="dropReseenPoints" label="leave out points the scan before re-sent (GSC)" />
                             </Panel>
                         </StepCard>
                     </>

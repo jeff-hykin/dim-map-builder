@@ -156,7 +156,7 @@ export interface Progress {
 export interface Job {
     id: number
     session: string
-    kind: "open" | "read" | "build" | "preview" | "save" | "tags" | "tf" | "globalMap" | "recordedMap"
+    kind: "open" | "read" | "build" | "preview" | "save" | "tags" | "tf" | "globalMap" | "premap" | "recordedMap"
     state: "running" | "done" | "failed" | "cancelled"
     progress: Progress | null
     fraction: number
@@ -442,6 +442,14 @@ export interface GenerateStatus {
         defaults: Record<string, any>
         rrdStreams: { name: string; enabled: boolean; hz: number }[]
     }
+    /** step 4: the GSC premap (keyframes, pose graph, scan context, landmarks under the map's name) */
+    premap: {
+        present: boolean
+        stale: boolean
+        record: { at: number; options: Record<string, any>; cloudStream: string; odometryStream: string; frame: string; worldFrame: string; scans: number; keyframes: number; unplaced: number; odometryEdges: number; loopEdges: number; landmarks: number; maxRangeM: number } | null
+        defaults: Record<string, any>
+        odometryStreams: string[]
+    }
 }
 
 export const api = {
@@ -499,6 +507,7 @@ export const api = {
     generateTags: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/tags`, json(options)),
     generateTf: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/tf`, json(options)),
     generateGlobal: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/global-map`, json(options)),
+    generatePremap: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/premap`, json(options)),
     useRecordedMap: (id: string, options: { stream?: string; voxelSize?: number } = {}) => call<{ job: Job }>(`api/sessions/${id}/generate/recorded-map`, json(options)),
     op: (id: string, op: string, region: Region, params: Record<string, unknown> = {}, preview = false) =>
         call<OpResult>(`api/sessions/${id}/op`, json({ op, region, params, preview })),

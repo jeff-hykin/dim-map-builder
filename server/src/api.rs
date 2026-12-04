@@ -203,6 +203,8 @@ pub fn routes() -> Routes<Arc<App>> {
         .when("you need a loop-closure-corrected tf tree written into a recording")
         .endpoint("POST", "api/sessions/{id}/generate/global-map", "Step 3, the global map, in the background: built through the corrected tf (useCorrectedTf, default true: runs step 2 first when the recording has none) with ray tracing, decimated, written into the recording as map_cloud (one cloud, stamped when written: dimos relocalization's premap) and beside it as <name>_map_cloud.pc2.lcm; it becomes the map in the editor. Options: useCorrectedTf, build {voxelSize, rayTracing, ray {...}, ...}, decimation {voxel, removeOutliers, neighbors, stdRatio}, rrd {enabled, streams [{name, enabled, hz}], map, tags, trajectory} (an .rrd beside the recording).", with_id(json!({ "useCorrectedTf": b("default true"), "build": json!({ "type": "object" }), "decimation": json!({ "type": "object" }), "rrd": json!({ "type": "object" }), "estimateOdometry": b("run dimSLAM first when the recording needs it (step 0)") })), generate_global)
         .when("you need the corrected global map built and written into a recording")
+        .endpoint("POST", "api/sessions/{id}/generate/premap", "Step 4, a GSC premap, in the background: what GSC (dimos's gsc_pgo) needs to relocalize on this map and keep solving it, written into the recording under the map's name (see schema.md, GSC premap). GSC's keyframes over a lidar and its odometry (cloudStream, default the tf step's; odometryStream, default the Odometry whose child frame is the cloud's frame; every 0.5 m / 10 deg, scans gathered to 2000 points at 0.1 m voxels: GSC's own rules), each placed by the corrected tf (runs step 2 first when the recording has none; tf = its options then): map/<name>/keyframes (body-frame clouds), keyframe_poses, odometry_edges and loop_edges (nav_msgs.Odometry keyframe/i -> keyframe/j with covariance; loops found by the Map Editor's loop closure at the solved poses), scan_context (GSC's Scan Context descriptor + ring key per keyframe, GSC's own crate) and landmarks (each grouped AprilTag sighting placed in the map, a gsc_msgs.LocationConstraint to apriltag/<id>).", with_id(json!({ "cloudStream": s("the lidar GSC reads (default: the tf step's)"), "odometryStream": s("the Odometry GSC reads (default: the one whose child frame is the cloud's frame)"), "keyframeDistanceM": n("GSC keyframe_min_distance_meters (0.5)"), "keyframeRotationDeg": n("GSC keyframe_min_rotation_degrees (10)"), "aggregatePoints": n("GSC auto_aggregate_cloud_size (2000)"), "voxelM": n("GSC submap_resolution (0.1)"), "dropReseenPoints": b("GSC drop_reseen_points (true)"), "scanContext": json!({ "type": "object", "description": "{ rings, sectors, maxRangeM (0 = from the first keyframe), lidarHeightM, scanReachShare, topK, matchThreshold }: GSC's scan_context_* config" }), "landmarkPrefix": s("landmark name prefix (apriltag/)"), "tf": json!({ "type": "object", "description": "the tf step's options, when it has to run first" }) })), generate_premap)
+        .when("you need a GSC premap (keyframes, pose graph, scan context, AprilTag landmarks) written into a recording, for GSC to relocalize on its map")
         .endpoint("POST", "api/sessions/{id}/generate/recorded-map", "Skip Generate: the newest message of the recording's own global_map PointCloud2 (status recordedMap: dimos's global_map stream, /global_map or <namespace>/global_map) becomes the map, in its own frame, in the background. A voxel map keeps its points (its spacing is the voxel size); a denser cloud is thinned to 5 cm. Nothing is written into the recording. Options: stream (default: recordedMap), voxelSize (m; thin to it).", with_id(json!({ "stream": s("the cloud stream to take the newest message of (default: the recording's global_map)"), "voxelSize": n("thin the map to this voxel, meters (default: keep a voxel map as it is)") })), generate_recorded)
         .when("the recording already has a global_map and you want it as the map without generating one")
         .endpoint("POST", "api/sessions/{id}/op", "Clean up or crop (undoable). op: floating (small disconnected clusters; params.minVoxels, default 30), outliers (statistical; params.neighbors default 20, params.stdRatio default 2), floor (the floor surface; params.thickness), walls (vertical surfaces; params.minHeight, default 0.3), keepWalls (everything but walls), cropOutside (keep only a box region), deleteInside (remove a box region), cropHeight (keep params.zMin..params.zMax). Returns { label, changed (voxels removed), remaining }; preview=true only counts (and adds preview: the points it would remove).", with_id(json!({ "op": required(s("floating | outliers | floor | walls | keepWalls | cropOutside | deleteInside | cropHeight")), "region": region.clone(), "params": json!({ "type": "object", "description": "the op's tunables: minVoxels, neighbors, stdRatio, thickness, minHeight, zMin, zMax (see above)" }), "preview": b("only count what it would remove, change nothing") })), op)
@@ -676,6 +678,24 @@ async fn generate_global(State(app): State<Arc<App>>, Path(id): Path<String>, Bo
     let (id, _) = session(&app, &id)?;
     let options = merged(mapping::global::GlobalOptions::default(), &body).context("global map options")?;
     Ok(Json(json!({ "job": app.generate_global(&id, options, estimate_odometry(&body))? })))
+}
+
+async fn generate_premap(State(app): State<Arc<App>>, Path(id): Path<String>, Body(body): Body) -> Result<Json<Value>> {
+    let (id, workspace) = session(&app, &id)?;
+    let options = merged(mapping::premap::PremapOptions::default(), &body).context("premap options")?;
+    // the tf step's options, for when it has to run first
+    let tf_options = match body.get("tf").filter(|v| v.is_object()).cloned() {
+        Some(given) => {
+            let (path, map) = {
+                let ws = workspace.lock().unwrap();
+                (std::path::PathBuf::from(ws.session.recording_path.clone()), ws.session.map().to_string())
+            };
+            let defaults = blocking(move || Ok(crate::pipeline::default_correction(&path, &map))).await?;
+            Some(merged(defaults, &given).context("tf correction options")?)
+        }
+        None => None,
+    };
+    Ok(Json(json!({ "job": app.generate_premap(&id, options, tf_options)? })))
 }
 
 async fn generate_recorded(State(app): State<Arc<App>>, Path(id): Path<String>, Body(body): Body) -> Result<Json<Value>> {

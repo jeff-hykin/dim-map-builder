@@ -25,11 +25,13 @@ pub struct GlobalOptions {
     pub tf: Option<crate::correct::CorrectOptions>,
     /// the tags step's options, when it has to run first
     pub tags: Option<crate::tags::TagOptions>,
+    /// the GSC premap step after the map (None = not run)
+    pub premap: Option<crate::premap::PremapOptions>,
 }
 
 impl Default for GlobalOptions {
     fn default() -> Self {
-        GlobalOptions { use_corrected_tf: true, build: crate::build::BuildOptions::default(), decimation: Decimation::default(), rrd: crate::rrd::RrdOptions::default(), tf: None, tags: None }
+        GlobalOptions { use_corrected_tf: true, build: crate::build::BuildOptions::default(), decimation: Decimation::default(), rrd: crate::rrd::RrdOptions::default(), tf: None, tags: None, premap: None }
     }
 }
 
