@@ -56,7 +56,7 @@ pub struct GlimpseGates {
 
 impl Default for GlimpseGates {
     fn default() -> Self {
-        GlimpseGates { min_sharpness: 60.0, max_reproj_px: 2.0, min_tag_px: 24.0, max_distance_m: 1.0, max_view_angle_deg: 45.0, max_linear_speed_mps: 0.5, max_angular_speed_dps: 50.0 }
+        GlimpseGates { min_sharpness: 60.0, max_reproj_px: 2.0, min_tag_px: 24.0, max_distance_m: 3.0, max_view_angle_deg: 45.0, max_linear_speed_mps: 0.5, max_angular_speed_dps: 50.0 }
     }
 }
 

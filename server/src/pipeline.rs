@@ -78,10 +78,13 @@ impl Drop for TempDir {
 pub fn run_tags(path: &Path, map: &str, options: &TagOptions, share: Share, cancel: &AtomicBool) -> Result<TagsRecord> {
     let share = share.part(0.0, 1.0, &TAGS_WEIGHTS);
     let recording = Recording::open(path)?;
-    let result = tags::detect(&recording, options, &mut |p| share.send(p), cancel)?;
+    // a recording whose images are gone regroups the raw glimpses it already has (and leaves them as they are)
+    let regroup = tags::pick_camera(&recording, &options.camera_stream).is_err();
+    let result = if regroup { tags::regroup(&recording, options)? } else { tags::detect(&recording, options, &mut |p| share.send(p), cancel)? };
     drop(recording);
     share.send(Progress { overall: Some(1.0), stage: "Writing the tags into the recording".into(), stage_index: 1, stage_count: 2, done: 1, total: 1, note: String::new() });
-    tags::write(path, &result, options, generation())?;
+    let written = TagOptions { raw: options.raw && !regroup, ..options.clone() };
+    tags::write(path, &result, &written, generation())?;
     let record = TagsRecord {
         at: now_seconds(),
         options: options.clone(),

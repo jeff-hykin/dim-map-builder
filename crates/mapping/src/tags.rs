@@ -225,6 +225,19 @@ pub fn detect(recording: &Recording, options: &TagOptions, progress: &mut dyn Fn
     Ok(result)
 }
 
+/// Regroups the recording's own raw_april_tags under `options`' gates (a recording whose images are gone); nothing is written.
+pub fn regroup(recording: &Recording, options: &TagOptions) -> Result<TagResult> {
+    let Some((mut raw, camera_frame)) = read(recording, RAW_STREAM)? else { bail!("this recording has no images to find markers in, and no {RAW_STREAM} to regroup") };
+    raw.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let mut result = TagResult { camera_frame, notes: vec![format!("no images: regrouped the {} glimpses already in {RAW_STREAM}", raw.len())], ..Default::default() };
+    for detection in &raw {
+        *result.markers.entry(detection.marker_id).or_default() += 1;
+    }
+    let (grouped, report) = group(&raw, &options.gates, &options.grouping, &options.exclude);
+    (result.raw, result.grouped, result.report) = (raw, grouped, report);
+    Ok(result)
+}
+
 fn raw_tags(detection: &Detection) -> serde_json::Value {
     serde_json::json!({
         "marker_id": detection.marker_id,
