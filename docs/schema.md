@@ -108,6 +108,28 @@ than the odometry's parent) runs on a temporary db in the app's data folder, del
 | `<map>/cloud` | `sensor_msgs.PointCloud2` | Step 3: the global map (through the corrected tf, ray traced, decimated, stray points removed), one message at the recording's start, in the world frame; Save writes the edited map there again (frame `map/<name>`). dimos relocalization finds a recording's maps by this stream and loads one as its premap, falling back to the flat `map_cloud` for a recording with no named map. Also written beside the recording as `<recording>_map_cloud.pc2.lcm` (that one LCM-encoded PointCloud2) |
 | `<map>/pipeline` | `std_msgs.String` | JSON: what each step last ran with, when, and what it found (so a later step knows whether it needs an earlier one, and the dialog shows it). Per map name, so two maps of one space each remember their own generation; the flat `map/pipeline` of versions before map names is still read when the map has none |
 
+## GSC premap (step 4)
+
+What GSC (dimos's `gsc_pgo`) needs to relocalize on this map and keep solving it (`POST .../generate/premap`). All
+under the map's name, so `<map>` is `map/<name>` (`.mcap`) or `map_<name>` (`.db`); poses are in the corrected tf's
+world frame (step 2's grandparent, e.g. `world` or `map`), not `map/<name>` (Save doesn't move these).
+
+| Stream / channel | dimos type | Content |
+| --- | --- | --- |
+| `<map>/keyframes` | `sensor_msgs.PointCloud2` | One per keyframe GSC would make from one lidar + odometry pair (`cloudStream`, `odometryStream`; GSC's rules: a keyframe once the odometry moved 0.5 m or turned 10°, the scans since gathered in the odometry frame, re-sent points left out, thinned to 0.1 m voxels, until 2000 points), at its scan's time: the gathered cloud in the odometry's child frame (GSC's body frame), x y z float32, `frame_id: "keyframe/<i>"` (i = its index, as dimos's go2 premap names keyframes). `.db` pose columns: its solved pose; tags `keyframe`, `frame` (the real frame), `world_frame` |
+| `<map>/keyframe_poses` | `geometry_msgs.PoseStamped` | The same keyframes' solved poses (the corrected tf at its time: world ← the odometry's child frame), `frame_id` = the world frame, in keyframe order; tags `keyframe` |
+| `<map>/odometry_edges` | `nav_msgs.Odometry` | The pose graph's odometry factors, keyframe i → i+1: `frame_id: "keyframe/<i>"`, `child_frame_id: "keyframe/<i+1>"`, pose = the odometry's step between them (as GSC measures it), pose covariance (ROS order x y z rx ry rz, diagonal) = the tf step's `pgo` odometry variances; at the later keyframe's time; tags `from`, `to` |
+| `<map>/loop_edges` | `nav_msgs.Odometry` | The loop closures, keyframe a → b, the same shape: pose = b seen from a as ICP measured it, covariance = rotation `pgo.loopRotVar`, translation the ICP's inlier RMSE² (the Map Editor's loop closure, mapping::pgo, searching at the solved poses: nearest older keyframe within `loopSearchRadius`, `loopTimeThresh` s apart, accepted under `loopScoreThresh`) |
+| `<map>/scan_context` | `std_msgs.String` | JSON per keyframe: `{ keyframe, ts, ring_key, descriptor, rings, sectors, max_range_m, lidar_height_m, top_k, match_threshold, scan_reach_share, frame }`; `descriptor` = rings × sectors floats, row-major, GSC's Scan Context of the keyframe's cloud (made by GSC's own crate, `dimos-scan-context`), `max_range_m` the ring range used (0 asked = from the first keyframe's cloud, as GSC does). JSON keeps each f32 exact |
+| `<map>/landmarks` | `gsc_msgs.LocationConstraint` | Each grouped AprilTag sighting (`april_tags`) placed in the world frame through the corrected tf: `to_id` = `apriltag/<marker id>` (dimos AprilTags' `landmark_prefix`), `frame_id` = the world frame, `map_id` = the map name, `kind` `apriltag`, pose = the tag in the world frame, covariance (GTSAM order, rotation first) diag(-1 × 3 = rotation unknown, 0.05² × 3), as dimos's AprilTags states a sighting; `constraint_instance_id` `apriltag/<id>#<map>/<k>`. `.db` pose columns = the pose; tags `to_id` |
+
+An `.mcap`'s channels also carry `premap.frame`, `premap.world_frame`, `premap.cloud_stream`, `premap.odometry_stream`
+and `premap.scan_context_source` as metadata. A stream with nothing to write (no loops, no tags) is removed. The step
+records what it ran with in `<map>/pipeline` (`premap`). No GPS yet: a recording with GPS would add its fixes as GSC's
+`coordinate_factor` takes them (nav_msgs.Odometry, frame_id = the GPS world frame, child = the antenna's mount, at the
+fix's time), for GSC to tie to the nearest premap keyframe through the odometry between (not built: no recording
+with GPS to test on).
+
 `<name>.rrd` (step 3, optional, beside the recording): the global map, the raw and corrected paths, each AprilTag as
 its own pattern at its place (with its id), and the streams picked at the rates picked (color images at 2 Hz by
 default, on a posed pinhole), all placed through the recording's tf.

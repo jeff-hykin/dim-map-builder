@@ -515,6 +515,71 @@ provides:
                         schema:
                             type: string
                         description: session id, or `current` (the recording open in the page)
+        /api/sessions/{id}/generate/premap:
+            post:
+                description: >-
+                    Step 4, a GSC premap, in the background: what GSC (dimos's gsc_pgo) needs to relocalize on this
+                    map and keep solving it, written into the recording under the map's name (see schema.md, GSC
+                    premap). GSC's keyframes over a lidar and its odometry (cloudStream, default the tf step's;
+                    odometryStream, default the Odometry whose child frame is the cloud's frame; every 0.5 m / 10
+                    deg, scans gathered to 2000 points at 0.1 m voxels: GSC's own rules), each placed by the
+                    corrected tf (runs step 2 first when the recording has none; tf = its options then):
+                    map/<name>/keyframes (body-frame clouds), keyframe_poses, odometry_edges and loop_edges
+                    (nav_msgs.Odometry keyframe/i -> keyframe/j with covariance; loops found by the Map Editor's
+                    loop closure at the solved poses), scan_context (GSC's Scan Context descriptor + ring key per
+                    keyframe, GSC's own crate) and landmarks (each grouped AprilTag sighting placed in the map, a
+                    gsc_msgs.LocationConstraint to apriltag/<id>).
+                x-when: >-
+                    you need a GSC premap (keyframes, pose graph, scan context, AprilTag landmarks) written into a
+                    recording, for GSC to relocalize on its map
+                parameters:
+                    -
+                        name: id
+                        in: path
+                        required: true
+                        schema:
+                            type: string
+                        description: 'session id, or `current` (the recording open in the page)'
+                requestBody:
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                properties:
+                                    cloudStream:
+                                        type: string
+                                        description: 'the lidar GSC reads (default: the tf step''s)'
+                                    odometryStream:
+                                        type: string
+                                        description: >-
+                                            the Odometry GSC reads (default: the one whose child frame is the
+                                            cloud's frame)
+                                    keyframeDistanceM:
+                                        type: number
+                                        description: GSC keyframe_min_distance_meters (0.5)
+                                    keyframeRotationDeg:
+                                        type: number
+                                        description: GSC keyframe_min_rotation_degrees (10)
+                                    aggregatePoints:
+                                        type: number
+                                        description: GSC auto_aggregate_cloud_size (2000)
+                                    voxelM:
+                                        type: number
+                                        description: GSC submap_resolution (0.1)
+                                    dropReseenPoints:
+                                        type: boolean
+                                        description: GSC drop_reseen_points (true)
+                                    scanContext:
+                                        type: object
+                                        description: >-
+                                            { rings, sectors, maxRangeM (0 = from the first keyframe), lidarHeightM,
+                                            scanReachShare, topK, matchThreshold }: GSC's scan_context_* config
+                                    landmarkPrefix:
+                                        type: string
+                                        description: landmark name prefix (apriltag/)
+                                    tf:
+                                        type: object
+                                        description: 'the tf step''s options, when it has to run first'
         /api/sessions/{id}/generate/recorded-map:
             post:
                 description: >-
