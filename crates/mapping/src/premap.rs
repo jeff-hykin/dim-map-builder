@@ -320,7 +320,10 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
             for (axis, information) in [x, y, z, rx, ry, rz].into_iter().enumerate() {
                 covariance[axis * 7] = 1.0 / information;
             }
-            Edge { from: e.from, to: e.to, relative: e.measured, covariance, is_loop: e.is_loop }
+            // the saved shape is the graph's zero-cost point: each edge is the solved poses' own relative pose (the
+            // odometry step or ICP fit only chose which keyframes are linked and how stiffly), so only new evidence bends it
+            let relative = keyframes[e.from].pose.inverse() * keyframes[e.to].pose;
+            Edge { from: e.from, to: e.to, relative, covariance, is_loop: e.is_loop }
         })
         .collect();
 
@@ -626,14 +629,18 @@ mod tests {
             let loops: Vec<&Edge> = premap.edges.iter().filter(|e| e.is_loop).collect();
             assert_eq!(odometry_edges.len(), n - 1);
             assert!(odometry_edges.iter().all(|e| e.to == e.from + 1));
-            // an odometry edge is the odometry's own step
-            let e = odometry_edges[3];
+            // every edge is exactly the solved poses' relative pose (the saved map is the graph's zero-cost point)
+            for e in &premap.edges {
+                let between = premap.keyframes[e.from].pose.inverse() * premap.keyframes[e.to].pose;
+                let off = e.relative.inverse() * between;
+                assert!(off.translation.vector.norm() < 1e-12 && off.rotation.angle() < 1e-12, "{name}: edge {} -> {}", e.from, e.to);
+            }
+            // not the drifting odometry's step
+            let e = odometry_edges[30];
             let step = premap.keyframes[e.from].local.inverse() * premap.keyframes[e.to].local;
-            assert!((e.relative.translation.vector - step.translation.vector).norm() < 1e-9);
+            assert!(e.relative.rotation.angle() < 1e-9 && step.rotation.angle() > 1e-3, "{name}: {} vs {}", e.relative.rotation.angle(), step.rotation.angle());
             assert!(!loops.is_empty(), "{name}: no loop closure");
             for l in &loops {
-                let truth = premap.keyframes[l.from].pose.inverse() * premap.keyframes[l.to].pose;
-                assert!((l.relative.translation.vector - truth.translation.vector).norm() < 0.1, "{name}: loop {} -> {}", l.from, l.to);
                 assert!(l.covariance[0] > 0.0 && l.covariance[35] > 0.0);
             }
             assert_eq!(premap.landmarks.len(), 1);
