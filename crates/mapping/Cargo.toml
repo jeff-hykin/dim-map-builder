@@ -30,10 +30,11 @@ dimos-voxel-ray-tracing = { git = "https://github.com/dimensionalOS/dimos", rev 
 dim_slam = { git = "https://github.com/dimensionalOS/dimSLAM", rev = "b6323a5f6e3781cae524fa905e031e285311bb51" }
 # the ray tracer's Config derives this crate's Validate
 validator = "0.21"
-# GSC's Scan Context descriptor (the premap step's scan_context), its own crate on dimos branch
-# jeff/feat/gsc_closure_candidates. TEMPORARY path dependency on a local dimos checkout until that branch is pushed;
-# then: git = "https://github.com/dimensionalOS/dimos", rev = "<its commit>", as dimos-voxel-ray-tracing above.
-dimos-scan-context = { path = "/Users/jeffhykin/repos/_gsc_cand_wt/dimos/navigation/scan_context/rust", default-features = false }
+# GSC's Scan Context descriptor (the premap step's scan_context) and GSC itself (its keyframing, so the premap's keyframes
+# are exactly the ones GSC makes), from dimos branch jeff/feat/gsc_reloc. TEMPORARY path dependencies on a local dimos
+# checkout until that branch is pushed; then: git = "https://github.com/dimensionalOS/dimos", rev = "<its commit>".
+dimos-scan-context = { path = "/Users/jeffhykin/repos/_gsc_reloc_wt/dimos/navigation/scan_context/rust", default-features = false }
+dimos-gsc-pgo = { path = "/Users/jeffhykin/repos/_gsc_reloc_wt/dimos/navigation/gsc_pgo/rust", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

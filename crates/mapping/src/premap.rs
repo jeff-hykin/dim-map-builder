@@ -1,9 +1,9 @@
 //! "GSC premap": what GSC (dimos's gsc_pgo) needs to relocalize against this map and keep solving it, written into the
 //! recording under the map's name (crate::names), like every other map stream:
 //!
-//! - the keyframes GSC itself would make from one odometry + lidar pair (GSC's rules: a keyframe once the odometry
-//!   moved 0.5 m or turned 10°, its scans gathered in the odometry frame, thinned to 0.1 m voxels, until 2000 points),
-//!   each with its time, its cloud in the sensor's frame and its solved pose (the corrected tf step 2 wrote);
+//! - the keyframes GSC itself makes from one odometry + lidar pair (GSC's own keyframing, `GscPgo::add_key_pose`, fed
+//!   as pgo-eval feeds it: each scan with the newest odometry at or before it, both in GSC's body frame), each with its
+//!   time, its cloud in the body frame as GSC indexes it, and its solved pose (the corrected tf step 2 wrote);
 //! - the pose graph over them: the odometry between consecutive keyframes and the loop closures the Map Editor's own
 //!   loop closure (crate::pgo) finds between them at their solved poses, each factor with its information;
 //! - GSC's Scan Context descriptor and ring key per keyframe, made by GSC's own crate (dimos-scan-context);
@@ -12,7 +12,6 @@
 //!
 //! The streams and their message types are in docs/schema.md ("GSC premap").
 use crate::build::{Cancelled, Progress};
-use crate::icp::voxel_downsample;
 use crate::pgo::{Pgo, PgoConfig};
 use crate::tf::{iso, parts, Iso, TfTree};
 use anyhow::{bail, Context, Result};
@@ -20,12 +19,12 @@ use dimos_recording::lcm::{self, Header, LocationConstraint, Odometry, Pose, Pos
 use dimos_recording::{db, mcap_io, Format, Message, Recording};
 use dimos_scan_context::descriptor;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// where the descriptor code comes from (the crate is a path dependency until its dimos branch is pushed)
-pub const SCAN_CONTEXT_SOURCE: &str = "dimos jeff/feat/gsc_closure_candidates dimos/navigation/scan_context/rust (dimos-scan-context)";
+pub const SCAN_CONTEXT_SOURCE: &str = "dimos jeff/feat/gsc_reloc dimos/navigation/scan_context/rust (dimos-scan-context)";
 
 /// The streams, under the map's name: `map/<name>/<leaf>` (`.mcap`), `map_<name>_<leaf>` (`.db`).
 pub const KEYFRAMES: &str = "keyframes";
@@ -63,6 +62,8 @@ pub struct PremapOptions {
     pub cloud_stream: String,
     /// the Odometry GSC reads; empty = the one whose child frame is the cloud's frame
     pub odometry_stream: String,
+    /// GSC's body frame (its `body_frame`): the odometry and the clouds are moved into it through the static tf
+    pub body_frame: String,
     /// GSC's keyframe_min_distance_meters / keyframe_min_rotation_degrees
     pub keyframe_distance_m: f64,
     pub keyframe_rotation_deg: f64,
@@ -86,6 +87,7 @@ impl Default for PremapOptions {
         PremapOptions {
             cloud_stream: String::new(),
             odometry_stream: String::new(),
+            body_frame: "base_link".into(),
             keyframe_distance_m: 0.5,
             keyframe_rotation_deg: 10.0,
             aggregate_points: 2000,
@@ -99,58 +101,26 @@ impl Default for PremapOptions {
     }
 }
 
-/// GSC's keyframing (`GscPgo::add_key_pose`, not planar), scan by scan.
-struct Keyframer<'a> {
-    options: &'a PremapOptions,
-    last: Option<Iso>,
-    gathered: Vec<[f64; 3]>,
-    previous: HashSet<[i64; 3]>,
+/// GSC's config with the premap step's keyframing options (everything else GSC's defaults); no place recognition.
+fn gsc_config(options: &PremapOptions) -> dimos_gsc_pgo::config::Config {
+    dimos_gsc_pgo::config::Config {
+        keyframe_min_distance_meters: options.keyframe_distance_m,
+        keyframe_min_rotation_degrees: options.keyframe_rotation_deg,
+        auto_aggregate_cloud_size: options.aggregate_points,
+        submap_resolution: options.voxel_m,
+        drop_reseen_points: options.drop_reseen_points,
+        // only its keyframes are read: no closure candidates, no pressure checks
+        closure_sources: dimos_gsc_pgo::config::ClosureSources::InputsOnly,
+        pressure_check_frequency: 0,
+        ..Default::default()
+    }
 }
 
-impl Keyframer<'_> {
-    /// One scan at odometry pose `local` (points in its frame): the keyframe's cloud in that frame when one is made.
-    fn add(&mut self, local: &Iso, points: &[[f32; 3]]) -> Option<Vec<[f32; 3]>> {
-        let o = self.options;
-        let due = self.last.is_none_or(|last| {
-            (local.translation.vector - last.translation.vector).norm() > o.keyframe_distance_m || local.rotation.angle_to(&last.rotation).to_degrees() > o.keyframe_rotation_deg
-        });
-        let placed: Vec<[f64; 3]> = points.iter().map(|p| (local * nalgebra::Point3::new(p[0] as f64, p[1] as f64, p[2] as f64)).coords.into()).collect();
-        // re-sent points: at the same place in the odometry frame (to 0.1 mm) as one the scan before sent
-        let fresh: Vec<bool> = if o.drop_reseen_points {
-            let key = |p: &[f64; 3]| p.map(|v| (v * 1e4).round() as i64);
-            let keys: Vec<[i64; 3]> = placed.iter().map(key).collect();
-            let fresh = keys.iter().map(|k| !self.previous.contains(k)).collect();
-            self.previous = keys.into_iter().collect();
-            fresh
-        } else {
-            vec![true; points.len()]
-        };
-        if o.aggregate_points == 0 {
-            if !due {
-                return None;
-            }
-            self.last = Some(*local);
-            return Some(points.iter().zip(&fresh).filter(|(_, &f)| f).map(|(p, _)| *p).collect());
-        }
-        self.gathered.extend(placed.into_iter().zip(&fresh).filter(|(_, &f)| f).map(|(p, _)| p));
-        if o.voxel_m > 0.0 {
-            self.gathered = voxel_downsample(std::mem::take(&mut self.gathered), o.voxel_m);
-        }
-        if !due || self.gathered.len() < o.aggregate_points {
-            return None;
-        }
-        self.last = Some(*local);
-        let to_body = local.inverse();
-        Some(
-            std::mem::take(&mut self.gathered)
-                .into_iter()
-                .map(|p| {
-                    let b = to_body * nalgebra::Point3::new(p[0], p[1], p[2]);
-                    [b.x as f32, b.y as f32, b.z as f32]
-                })
-                .collect(),
-        )
-    }
+/// An isometry as GSC's row-major rotation and translation.
+fn gsc_pose(pose: &Iso) -> ([[f64; 3]; 3], [f64; 3]) {
+    let m = pose.rotation.to_rotation_matrix();
+    let t = pose.translation.vector;
+    (std::array::from_fn(|i| std::array::from_fn(|j| m[(i, j)])), [t.x, t.y, t.z])
 }
 
 /// A keyframe of the premap.
@@ -233,10 +203,10 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         options.odometry_stream.clone()
     };
     let mut trajectory: Vec<(f64, Iso)> = Vec::new();
-    let mut frame = String::new();
+    let mut child = String::new();
     recording.for_each(&odometry_stream, |ts, message, _| {
         if let Message::Odometry(odometry) = message {
-            frame = odometry.child_frame_id.trim_start_matches('/').to_string();
+            child = odometry.child_frame_id.trim_start_matches('/').to_string();
             trajectory.push((ts, iso(odometry.pose.position, odometry.pose.orientation)));
         }
         Ok(true)
@@ -245,18 +215,22 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         bail!("{odometry_stream} has no Odometry");
     }
     trajectory.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // a cloud in another frame is moved into the odometry's child frame through the (static) mount between them
-    let mount = if cloud_frame == frame {
-        None
-    } else {
-        let start = trajectory[0].0;
-        Some(tree.lookup(&frame, &cloud_frame, start, f64::INFINITY).with_context(|| format!("{cloud_stream} is in {cloud_frame} and tf has no mount from it to {frame} ({odometry_stream}'s child)"))?)
-    };
+    // GSC's body frame, as pgo-eval poses it: the odometry's child pose times the static mount child -> body, and each
+    // cloud moved into it through the static mount from its own frame
+    let frame = options.body_frame.trim_start_matches('/').to_string();
+    let start = trajectory[0].0;
+    let body_in_child = tree.lookup(&child, &frame, start, f64::INFINITY).with_context(|| format!("tf has no mount between {child} ({odometry_stream}'s child) and the body frame {frame}"))?;
+    let cloud_in_body = tree.lookup(&frame, &cloud_frame, start, f64::INFINITY).with_context(|| format!("{cloud_stream} is in {cloud_frame} and tf has no mount from it to the body frame {frame}"))?;
+    for (_, pose) in trajectory.iter_mut() {
+        *pose *= body_in_child;
+    }
+    let (cloud_rotation, cloud_translation) = gsc_pose(&cloud_in_body);
 
     let total = recording.streams()?.iter().find(|s| s.name == cloud_stream).map_or(0, |s| s.count);
-    let mut keyframer = Keyframer { options, last: None, gathered: Vec::new(), previous: HashSet::new() };
+    let mut gsc = dimos_gsc_pgo::gsc_pgo::GscPgo::new(gsc_config(options));
     let mut made: Vec<(f64, Iso, Vec<[f32; 3]>)> = Vec::new();
     let mut scans = 0usize;
+    let mut cursor = 0usize;
     recording.for_each(&cloud_stream, |ts, message, _| {
         scans += 1;
         if scans % 32 == 0 {
@@ -266,14 +240,28 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
             }
         }
         let Message::Cloud(cloud) = message else { return Ok(true) };
-        // GSC pairs a scan with the odometry at its arrival (the log clock)
-        let Some(local) = crate::correct::pose_at(&trajectory, ts) else { return Ok(true) };
-        let points: Vec<[f32; 3]> = match &mount {
-            Some(mount) => cloud.points.iter().map(|p| crate::tf::transform_point(mount, *p)).collect(),
-            None => cloud.points,
+        // as pgo-eval: the newest odometry at or before the scan (its time is the keyframe's)
+        while cursor + 1 < trajectory.len() && trajectory[cursor + 1].0 <= ts {
+            cursor += 1;
+        }
+        let (odometry_ts, local) = trajectory[cursor];
+        if odometry_ts > ts {
+            return Ok(true);
+        }
+        let points = if cloud_in_body == Iso::identity() {
+            cloud.points
+        } else {
+            dimos_gsc_pgo::pointcloud::transform_cloud(&cloud.points, &cloud_rotation, &cloud_translation)
         };
-        if let Some(body) = keyframer.add(&local, &points) {
-            made.push((ts, local, body));
+        let (rotation, translation) = gsc_pose(&local);
+        let mut pose = dimos_gsc_pgo::gsc_pgo::PoseWithTime::new(rotation, translation);
+        let seconds = odometry_ts as i32;
+        pose.set_time(seconds, ((odometry_ts - seconds as f64) * 1e9) as u32);
+        let scan = dimos_gsc_pgo::gsc_pgo::CloudWithPose { cloud: Some(std::sync::Arc::new(points)), pose };
+        if gsc.add_key_pose(&scan) {
+            let time = gsc.key_poses().last().map_or(odometry_ts, |k| k.time);
+            let body = gsc.newest_keyframe_cloud().map_or_else(Vec::new, |c| c.to_vec());
+            made.push((time, local, body));
         }
         Ok(true)
     })?;
@@ -607,7 +595,8 @@ mod tests {
             let path = fixture(dir.path(), name);
             let recording = Recording::open(&path).unwrap();
             let tree = crate::frames::tf_tree(&recording).unwrap();
-            let options = PremapOptions { cloud_stream: if name.ends_with(".db") { "lidar" } else { "/lidar" }.into(), ..Default::default() };
+            // the fixture's body is its lidar (no base_link in its tf)
+            let options = PremapOptions { cloud_stream: if name.ends_with(".db") { "lidar" } else { "/lidar" }.into(), body_frame: "lidar".into(), ..Default::default() };
             let premap = compute(&recording, &tree, "world", "v1", &options, &PgoConfig::default(), 0.2, &mut |_| {}, &AtomicBool::new(false)).unwrap();
             drop(recording);
             assert_eq!(premap.frame, "lidar", "{name}");
@@ -701,29 +690,5 @@ mod tests {
             let landmarks = payloads(&recording, &stream(LANDMARKS));
             assert_eq!(lcm::decode_location_constraint(&landmarks[0].1).unwrap(), *tag);
         }
-    }
-
-    /// GSC's gathering: a due keyframe waits for 2000 voxels; a re-sent scan adds nothing.
-    #[test]
-    fn keyframes_wait_for_enough_points_and_skip_resent_ones() {
-        let options = PremapOptions::default();
-        let mut keyframer = Keyframer { options: &options, last: None, gathered: Vec::new(), previous: HashSet::new() };
-        // 900 points, 0.2 m apart: three scans before the first keyframe
-        let scan: Vec<[f32; 3]> = (0..900).map(|i| [(i % 30) as f32 * 0.2, (i / 30) as f32 * 0.2, 0.0]).collect();
-        let shifted = |dz: f32| scan.iter().map(|p| [p[0], p[1], p[2] + dz]).collect::<Vec<_>>();
-        let at = Iso::identity();
-        assert!(keyframer.add(&at, &scan).is_none());
-        // the same scan again: re-sent, nothing gathered
-        assert!(keyframer.add(&at, &scan).is_none());
-        assert_eq!(keyframer.gathered.len(), 900);
-        assert!(keyframer.add(&at, &shifted(0.5)).is_none());
-        let cloud = keyframer.add(&at, &shifted(1.0)).expect("2700 voxels gathered");
-        assert_eq!(cloud.len(), 2700);
-        // not moved since: no keyframe however many points
-        for dz in [1.5, 2.0, 2.5] {
-            assert!(keyframer.add(&at, &shifted(dz)).is_none());
-        }
-        let moved = Iso::translation(0.6, 0.0, 0.0);
-        assert!(keyframer.add(&moved, &shifted(3.0)).is_some());
     }
 }
