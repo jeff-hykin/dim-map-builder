@@ -29,11 +29,12 @@ pub const SCAN_CONTEXT_SOURCE: &str = "dimos jeff/feat/gsc_reloc dimos/navigatio
 /// The streams, under the map's name: `map/<name>/<leaf>` (`.mcap`), `map_<name>_<leaf>` (`.db`).
 pub const KEYFRAMES: &str = "keyframes";
 pub const KEYFRAME_POSES: &str = "keyframe_poses";
+pub const KEYFRAME_ODOMETRY: &str = "keyframe_odometry";
 pub const ODOMETRY_EDGES: &str = "odometry_edges";
 pub const LOOP_EDGES: &str = "loop_edges";
 pub const SCAN_CONTEXT: &str = "scan_context";
 pub const LANDMARKS: &str = "landmarks";
-pub const LEAVES: [&str; 6] = [KEYFRAMES, KEYFRAME_POSES, ODOMETRY_EDGES, LOOP_EDGES, SCAN_CONTEXT, LANDMARKS];
+pub const LEAVES: [&str; 7] = [KEYFRAMES, KEYFRAME_POSES, KEYFRAME_ODOMETRY, ODOMETRY_EDGES, LOOP_EDGES, SCAN_CONTEXT, LANDMARKS];
 
 /// GSC's Scan Context grid (its `scan_context_*` config); a consumer comparing against these must use the same.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -151,10 +152,12 @@ pub struct Edge {
 #[derive(Debug, Clone)]
 pub struct Premap {
     pub world_frame: String,
-    /// the keyframes' frame: the odometry's child frame
+    /// the keyframes' frame: GSC's body frame
     pub frame: String,
     pub cloud_stream: String,
     pub odometry_stream: String,
+    /// the odometry's fixed frame (keyframe_odometry's frame)
+    pub odometry_frame: String,
     pub scans: usize,
     /// keyframes GSC would make that the corrected tf couldn't place (left out)
     pub unplaced: usize,
@@ -203,10 +206,11 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         options.odometry_stream.clone()
     };
     let mut trajectory: Vec<(f64, Iso)> = Vec::new();
-    let mut child = String::new();
+    let (mut child, mut odometry_frame) = (String::new(), String::new());
     recording.for_each(&odometry_stream, |ts, message, _| {
         if let Message::Odometry(odometry) = message {
             child = odometry.child_frame_id.trim_start_matches('/').to_string();
+            odometry_frame = odometry.header.frame_id.trim_start_matches('/').to_string();
             trajectory.push((ts, iso(odometry.pose.position, odometry.pose.orientation)));
         }
         Ok(true)
@@ -316,7 +320,7 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         .collect();
 
     let landmarks = landmarks(recording, tree, world_frame, map, options, tf_tolerance)?;
-    Ok(Premap { world_frame: world_frame.to_string(), frame, cloud_stream, odometry_stream, scans, unplaced, max_range_m, keyframes, edges, landmarks })
+    Ok(Premap { world_frame: world_frame.to_string(), frame, cloud_stream, odometry_stream, odometry_frame, scans, unplaced, max_range_m, keyframes, edges, landmarks })
 }
 
 /// Each grouped AprilTag sighting (`april_tags`) placed in the world frame through the corrected tf at its time.
@@ -393,6 +397,20 @@ fn streams(premap: &Premap, options: &PremapOptions) -> Vec<Written> {
             payload: lcm::encode_pose_stamped(&PoseStamped { header: Header::at(keyframe.ts, &premap.world_frame), pose: pose_of(&keyframe.pose) }),
         })
         .collect();
+    // each keyframe's odometry pose (what GSC's live side aggregates and keyframes by): GSC aggregates a premap's
+    // place-recognition clouds with these, as its live side does, so a clock offset between the odometry and the
+    // corrected tf can't smear them
+    let odometry = premap
+        .keyframes
+        .iter()
+        .enumerate()
+        .map(|(k, keyframe)| db::NewRow {
+            ts: keyframe.ts,
+            pose: Some(row_pose(&keyframe.local)),
+            tags: Some(serde_json::json!({ "keyframe": k })),
+            payload: lcm::encode_pose_stamped(&PoseStamped { header: Header::at(keyframe.ts, &premap.odometry_frame), pose: pose_of(&keyframe.local) }),
+        })
+        .collect();
     let edges = |loops: bool| {
         premap
             .edges
@@ -439,6 +457,7 @@ fn streams(premap: &Premap, options: &PremapOptions) -> Vec<Written> {
     vec![
         Written { leaf: KEYFRAMES, kind: lcm::POINT_CLOUD2_TYPE, rows: keyframes },
         Written { leaf: KEYFRAME_POSES, kind: lcm::POSE_STAMPED_TYPE, rows: poses },
+        Written { leaf: KEYFRAME_ODOMETRY, kind: lcm::POSE_STAMPED_TYPE, rows: odometry },
         Written { leaf: ODOMETRY_EDGES, kind: lcm::ODOMETRY_TYPE, rows: edges(false) },
         Written { leaf: LOOP_EDGES, kind: lcm::ODOMETRY_TYPE, rows: edges(true) },
         Written { leaf: SCAN_CONTEXT, kind: lcm::STRING_TYPE, rows: scan_context },
@@ -667,6 +686,13 @@ mod tests {
                 .unwrap();
             assert_eq!(poses.len(), n);
             assert_eq!(poses[0].header.frame_id, "world");
+            // the odometry pose of each keyframe, in the odometry's frame
+            let odometry = payloads(&recording, &stream(KEYFRAME_ODOMETRY));
+            assert_eq!(odometry.len(), n);
+            let first = lcm::decode_pose_stamped(&odometry[3].1).unwrap();
+            assert_eq!(first.header.frame_id, "odom");
+            let local = iso(first.pose.position, first.pose.orientation);
+            assert!((local.inverse() * premap.keyframes[3].local).translation.vector.norm() < 1e-9);
             let edges = payloads(&recording, &stream(LOOP_EDGES));
             let first = lcm::decode_odometry(&edges[0].1).unwrap();
             assert_eq!((first.header.frame_id.clone(), first.child_frame_id.clone()), (keyframe_frame(loops[0].from), keyframe_frame(loops[0].to)));
