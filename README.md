@@ -45,6 +45,10 @@ everything else is optional and in any order.
      dimos relocalization loads) and beside it as `<name>_map_cloud.pc2.lcm`; it becomes
      the map in the editor. Optionally an `.rrd` beside the recording too: the map, the paths, each AprilTag drawn as its
      own pattern with its id, and the streams picked at the rates picked (color images at 2 Hz by default).
+  4. **GSC premap** (opt-in, "GSC premap (to relocalize on)" under Details): what dimos's GSC (`gsc_pgo`) needs to
+     relocalize on this map and keep solving it: GSC's own keyframes at their corrected poses, their pose graph, GSC's
+     Scan Context per keyframe and the AprilTags as landmarks, written into the recording (`.db` or `.mcap`) under the
+     map's name; GSC's `premap_file` is that recording, its `premap_name` the map's name (see [schema](docs/schema.md)).
 - **Already has a map** (a `global_map` PointCloud2: dimos's `global_map` stream, `/global_map` or `<ns>/global_map`):
   Generate offers it first (the highlighted button): **Use /global_map** makes its last message the map (the aggregated
   scan; a voxel map keeps its points and its spacing is the voxel size, a denser cloud is thinned to 5 cm). Nothing is

@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "dimos-app-server"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "anyhow",
  "axum",
@@ -1402,6 +1402,7 @@ dependencies = [
 [[package]]
 name = "dimos-gsc-pgo"
 version = "0.1.0"
+source = "git+https://github.com/dimensionalOS/dimos?rev=b1a2f21a555a5af511fe7dcb0c41f870814ad1b9#b1a2f21a555a5af511fe7dcb0c41f870814ad1b9"
 dependencies = [
  "dimos-scan-context",
  "faer",
@@ -1470,6 +1471,7 @@ dependencies = [
 [[package]]
 name = "dimos-scan-context"
 version = "0.1.0"
+source = "git+https://github.com/dimensionalOS/dimos?rev=b1a2f21a555a5af511fe7dcb0c41f870814ad1b9#b1a2f21a555a5af511fe7dcb0c41f870814ad1b9"
 dependencies = [
  "rayon",
 ]
