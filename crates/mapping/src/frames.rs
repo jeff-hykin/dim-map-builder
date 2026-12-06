@@ -160,6 +160,8 @@ pub fn analyze(recording: &Recording, tree: &TfTree) -> Result<TfAnalysis> {
     // a corrected copy (its channel names the raw scans in `derived_from`) comes before the scans it was made from
     let sources: BTreeSet<String> = streams.iter().filter_map(|s| s.derived_from.clone()).collect();
     for stream in streams.into_iter().filter(|s| s.kind == Kind::Cloud && s.count > 0) {
+        // the first scan's frame stands for the stream; a scan in another frame (two lidars on one stream) is moved into
+        // it by correct::for_each_scan
         let mut frame = None;
         recording.for_each(&stream.name, |_, message, _| {
             if let Message::Cloud(cloud) = message {

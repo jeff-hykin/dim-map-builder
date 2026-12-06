@@ -170,7 +170,7 @@ pub struct Premap {
 /// The Odometry stream whose child frame is `frame` (the GSC pair of a lidar), preferring one that isn't a corrected copy.
 pub fn odometry_for(recording: &Recording, frame: &str) -> Result<Option<String>> {
     let mut found = Vec::new();
-    for stream in recording.streams()?.iter().filter(|s| s.type_name == lcm::ODOMETRY_TYPE && s.count > 0) {
+    for stream in recording.streams()?.iter().filter(|s| s.kind == dimos_recording::Kind::Odometry && s.count > 0) {
         let mut child = None;
         recording.for_each(&stream.name, |_, message, _| {
             if let Message::Odometry(odometry) = message {
@@ -200,8 +200,14 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
     if cloud_frame.is_empty() {
         bail!("no point cloud in {cloud_stream}");
     }
+    let body_frame = options.body_frame.trim_start_matches('/');
     let odometry_stream = if options.odometry_stream.is_empty() {
-        odometry_for(recording, &cloud_frame)?.with_context(|| format!("no Odometry stream has {cloud_frame} ({cloud_stream}'s frame) as its child: name the odometry GSC reads (odometryStream)"))?
+        // the lidar's own odometry, else the body's (a stream of two lidars, e.g. the M20's, has only the body's)
+        let found = match odometry_for(recording, &cloud_frame)? {
+            Some(found) => Some(found),
+            None => odometry_for(recording, body_frame)?,
+        };
+        found.with_context(|| format!("no Odometry stream has {cloud_frame} ({cloud_stream}'s frame) or the body frame {body_frame} as its child: name the odometry GSC reads (odometryStream)"))?
     } else {
         options.odometry_stream.clone()
     };
@@ -224,11 +230,11 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
     let frame = options.body_frame.trim_start_matches('/').to_string();
     let start = trajectory[0].0;
     let body_in_child = tree.lookup(&child, &frame, start, f64::INFINITY).with_context(|| format!("tf has no mount between {child} ({odometry_stream}'s child) and the body frame {frame}"))?;
-    let cloud_in_body = tree.lookup(&frame, &cloud_frame, start, f64::INFINITY).with_context(|| format!("{cloud_stream} is in {cloud_frame} and tf has no mount from it to the body frame {frame}"))?;
     for (_, pose) in trajectory.iter_mut() {
         *pose *= body_in_child;
     }
-    let (cloud_rotation, cloud_translation) = gsc_pose(&cloud_in_body);
+    // each scan's own frame -> body mount, looked up once per frame (a stream can mix lidars, e.g. the M20's front + rear)
+    let mut mounts: BTreeMap<String, (Iso, [[f64; 3]; 3], [f64; 3])> = BTreeMap::new();
 
     let total = recording.streams()?.iter().find(|s| s.name == cloud_stream).map_or(0, |s| s.count);
     let mut gsc = dimos_gsc_pgo::gsc_pgo::GscPgo::new(gsc_config(options));
@@ -252,10 +258,17 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         if odometry_ts > ts {
             return Ok(true);
         }
-        let points = if cloud_in_body == Iso::identity() {
+        let scan_frame = cloud.frame_id.trim_start_matches('/');
+        if !mounts.contains_key(scan_frame) {
+            let cloud_in_body = tree.lookup(&frame, scan_frame, start, f64::INFINITY).with_context(|| format!("{cloud_stream} has scans in {scan_frame} and tf has no mount from it to the body frame {frame}"))?;
+            let (rotation, translation) = gsc_pose(&cloud_in_body);
+            mounts.insert(scan_frame.to_string(), (cloud_in_body, rotation, translation));
+        }
+        let (cloud_in_body, cloud_rotation, cloud_translation) = &mounts[scan_frame];
+        let points = if *cloud_in_body == Iso::identity() {
             cloud.points
         } else {
-            dimos_gsc_pgo::pointcloud::transform_cloud(&cloud.points, &cloud_rotation, &cloud_translation)
+            dimos_gsc_pgo::pointcloud::transform_cloud(&cloud.points, cloud_rotation, cloud_translation)
         };
         let (rotation, translation) = gsc_pose(&local);
         let mut pose = dimos_gsc_pgo::gsc_pgo::PoseWithTime::new(rotation, translation);
@@ -716,5 +729,79 @@ mod tests {
             let landmarks = payloads(&recording, &stream(LANDMARKS));
             assert_eq!(lcm::decode_location_constraint(&landmarks[0].1).unwrap(), *tag);
         }
+    }
+
+    /// A world point on the fixture room's walls or its row of boxes (within `tolerance` m).
+    fn on_the_room(p: [f32; 3], tolerance: f32) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < tolerance;
+        near(p[0], -2.0) || near(p[0], 10.0) || near(p[1], -2.0) || near(p[1], 10.0) || (p[1] > 4.0 - tolerance && p[1] < 4.3 + tolerance)
+    }
+
+    /// One stream carrying two lidars (the M20's front + rear, each scan in its own frame, mounted facing opposite
+    /// ways on base_link): the premap and the tf step's scans put every scan through its own frame's mount, so each
+    /// lands on the room's walls; a frame tf can't mount is an error naming it.
+    #[test]
+    fn a_stream_of_two_lidars_uses_each_scans_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two_lidars.mcap");
+        let front = Iso::from_parts(Translation3::new(0.4, 0.0, 0.1), UnitQuaternion::identity());
+        let rear = Iso::from_parts(Translation3::new(-0.4, 0.0, 0.1), UnitQuaternion::from_euler_angles(0.0, 0.0, std::f64::consts::PI));
+        let mut messages: Vec<(&str, &str, &str, f64, Vec<u8>)> = Vec::new();
+        let corners = [[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [0.0, 8.0], [0.0, 0.0]];
+        let mut ts = 100.0;
+        for leg in 0..4 {
+            let (a, b) = (corners[leg], corners[leg + 1]);
+            for step in 0..20 {
+                let s = step as f64 / 20.0;
+                let body = Iso::from_parts(Translation3::new(a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, 0.5), UnitQuaternion::from_euler_angles(0.0, 0.0, leg as f64 * 0.3));
+                ts += 0.5;
+                messages.push(("/tf", "lcm", lcm::TF_TYPE, ts, encode_tf(&[edge(ts, "world", "odom", &Iso::identity()), edge(ts, "odom", "base_link", &body), edge(ts, "base_link", "front_lidar", &front), edge(ts, "base_link", "rear_lidar", &rear)])));
+                messages.push(("/odometry", "lcm", lcm::ODOMETRY_TYPE, ts, encode_odometry(&Odometry { header: Header::at(ts, "odom"), child_frame_id: "base_link".into(), pose: pose_of(&body) })));
+                let (frame, mount) = if step % 2 == 0 { ("front_lidar", &front) } else { ("rear_lidar", &rear) };
+                messages.push(("/lidar", "lcm", lcm::POINT_CLOUD2_TYPE, ts, encode_xyz_cloud(&Header::at(ts, frame), &scan(&(body * mount)), None)));
+            }
+        }
+        mcap_io::write_fixture(&path, &messages);
+        let recording = Recording::open(&path).unwrap();
+        let tree = crate::frames::tf_tree(&recording).unwrap();
+
+        // the premap: GSC's keyframe clouds (base_link) at their placed poses
+        let options = PremapOptions { cloud_stream: "/lidar".into(), ..Default::default() };
+        let premap = compute(&recording, &tree, "world", "v1", &options, &PgoConfig::default(), 0.2, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!((premap.frame.as_str(), premap.odometry_stream.trim_start_matches('/')), ("base_link", "odometry"));
+        assert!(premap.keyframes.len() >= 4, "{} keyframes", premap.keyframes.len());
+        for keyframe in &premap.keyframes {
+            let off: Vec<_> = keyframe.cloud.iter().map(|p| crate::tf::transform_point(&keyframe.pose, *p)).filter(|p| !on_the_room(*p, 0.1)).collect();
+            assert!(off.is_empty(), "keyframe at {}: {} of {} points off the walls, e.g. {:?}", keyframe.ts, off.len(), keyframe.cloud.len(), off.first());
+        }
+
+        // the tf step: every scan in the plan's sensor frame, at that frame's pose
+        let analysis = crate::frames::analyze(&recording, &tree).unwrap();
+        let correct_options = crate::correct::CorrectOptions::default();
+        let plan = crate::correct::plan(&analysis, &correct_options).unwrap();
+        assert_eq!((plan.sensor_frame.as_str(), plan.odometry_child.as_str()), ("front_lidar", "base_link"));
+        let mut scans = 0;
+        crate::correct::for_each_scan(&recording, &tree, &plan, &correct_options, &mut |_, _| {}, &AtomicBool::new(false), |scan| {
+            scans += 1;
+            let off = scan.points.iter().map(|p| crate::tf::transform_point(&scan.pose, *p)).filter(|p| !on_the_room(*p, 0.01)).count();
+            assert_eq!(off, 0, "scan at {}: {off} of {} points off the walls", scan.ts, scan.points.len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(scans, 80);
+        drop(recording);
+
+        // a scan in a frame tf doesn't mount: both steps name it
+        let mut unmounted = messages.clone();
+        unmounted.push(("/lidar", "lcm", lcm::POINT_CLOUD2_TYPE, 120.0, encode_xyz_cloud(&Header::at(120.0, "side_lidar"), &[[1.0, 0.0, 0.0]], None)));
+        unmounted.sort_by(|a, b| a.3.total_cmp(&b.3));
+        let path = dir.path().join("unmounted.mcap");
+        mcap_io::write_fixture(&path, &unmounted);
+        let recording = Recording::open(&path).unwrap();
+        let tree = crate::frames::tf_tree(&recording).unwrap();
+        let error = compute(&recording, &tree, "world", "v1", &options, &PgoConfig::default(), 0.2, &mut |_| {}, &AtomicBool::new(false)).unwrap_err();
+        assert!(format!("{error:#}").contains("side_lidar"), "{error:#}");
+        let error = crate::correct::for_each_scan(&recording, &tree, &plan, &correct_options, &mut |_, _| {}, &AtomicBool::new(false), |_| Ok(())).unwrap_err();
+        assert!(format!("{error:#}").contains("side_lidar"), "{error:#}");
     }
 }

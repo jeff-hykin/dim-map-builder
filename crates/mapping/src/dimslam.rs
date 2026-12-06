@@ -415,6 +415,12 @@ pub fn estimate(recording: &Recording, tree: &TfTree, inputs: &Inputs, config: &
             slam.handle_imu(&sample, &mount);
         } else {
             let Ok(cloud) = dimos_recording::decode_point_cloud2(encoding, payload) else { return Ok(true) };
+            // one lidar, one extrinsic: a stream mixing lidars (the M20's front + rear) can't be fed to it as one
+            let scan_frame = cloud.header.frame_id.trim_start_matches('/');
+            if scan_frame != lidar_frame {
+                failure = Some(anyhow::anyhow!("dimSLAM takes one lidar and {} mixes {lidar_frame} and {scan_frame} scans", inputs.lidar));
+                return Ok(false);
+            }
             let Ok(scan) = lidar_scan(&cloud, &slam_lidar) else { return Ok(true) };
             offsets.push((log, cloud.header.ts()));
             if deskewing {

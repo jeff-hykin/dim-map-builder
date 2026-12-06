@@ -255,6 +255,7 @@ pub fn for_each_scan(recording: &Recording, tree: &TfTree, plan: &Plan, options:
     let every = options.every.max(1) as u64;
     let (mut index, mut used, mut skipped) = (0u64, 0usize, 0usize);
     let mut failure = None;
+    let mut connected = std::collections::BTreeSet::new();
     recording.for_each(&plan.cloud_stream, |ts, message, _| {
         index += 1;
         if index % 32 == 0 {
@@ -273,7 +274,22 @@ pub fn for_each_scan(recording: &Recording, tree: &TfTree, plan: &Plan, options:
             skipped += 1;
             return Ok(true);
         };
-        let points = if plan.compensate {
+        // each scan's own frame (a stream can mix lidars, e.g. the M20's front + rear): moved into the sensor frame
+        let scan_frame = cloud.frame_id.trim_start_matches('/');
+        let points = if scan_frame != plan.cloud_frame {
+            if !connected.contains(scan_frame) {
+                if tree.lookup(&plan.sensor_frame, scan_frame, stamp, f64::INFINITY).is_none() {
+                    failure = Some(anyhow::anyhow!("{} has scans in {scan_frame} and tf doesn't connect it to {}", plan.cloud_stream, plan.sensor_frame));
+                    return Ok(false);
+                }
+                connected.insert(scan_frame.to_string());
+            }
+            let Some(mount) = at(&plan.sensor_frame, scan_frame) else {
+                skipped += 1;
+                return Ok(true);
+            };
+            cloud.points.iter().map(|p| crate::tf::transform_point(&mount, *p)).collect()
+        } else if plan.compensate {
             let Some(mount) = at(&plan.cloud_frame, &plan.sensor_frame) else {
                 skipped += 1;
                 return Ok(true);
