@@ -161,10 +161,59 @@ pub struct Premap {
     pub scans: usize,
     /// keyframes GSC would make that the corrected tf couldn't place (left out)
     pub unplaced: usize,
+    /// scans outside the odometry's time span (left out)
+    pub outside_odometry: usize,
     pub max_range_m: f64,
     pub keyframes: Vec<Keyframe>,
     pub edges: Vec<Edge>,
     pub landmarks: Vec<LocationConstraint>,
+}
+
+/// The dimos stack's deskewed scans (dimSLAM's `deskewed_cloud`, each in its lidar's frame at the scan's end).
+pub const STACK_DESKEWED: &str = "deskewed_cloud";
+
+/// The scans and odometry the premap is built from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub cloud_stream: String,
+    /// empty: the Odometry whose child is the scans' frame, else the body frame (`odometry_for`)
+    pub odometry_stream: String,
+    /// which of the paths below, for the record and the log
+    pub note: String,
+}
+
+/// Where the premap's scans come from, best first: the ones named (cloudStream); dimSLAM's deskewed scans and its
+/// odometry (the dimos stack's `deskewed_cloud`, or the Map Editor's own `/dimslam_lidar` + `/dimslam_odometry`); else
+/// `raw`, the tf step's scans. Err(raw stream): its points carry their own times and `can_deskew` (an IMU beside it),
+/// so dimSLAM should deskew it first (`dimslam::deskew_inputs`), whatever odometry the recording has.
+pub fn pick_source(recording: &Recording, options: &PremapOptions, raw: &str, can_deskew: bool) -> Result<std::result::Result<Source, String>> {
+    if !options.cloud_stream.is_empty() {
+        return Ok(Ok(Source { cloud_stream: options.cloud_stream.clone(), odometry_stream: options.odometry_stream.clone(), note: format!("{} as named (cloudStream), each scan at the odometry interpolated to its stamp", options.cloud_stream) }));
+    }
+    let streams = recording.streams()?;
+    let present = |name: &str| streams.iter().find(|s| s.name.trim_start_matches('/') == name.trim_start_matches('/') && s.count > 0).map(|s| s.name.clone());
+    if let Some(stack) = present(STACK_DESKEWED) {
+        return Ok(Ok(Source { cloud_stream: stack.clone(), odometry_stream: options.odometry_stream.clone(), note: format!("dimSLAM's deskewed scans from the dimos stack ({stack}) and its odometry") }));
+    }
+    if let (Some(cloud), Some(odometry)) = (present(crate::dimslam::CLOUD_TOPIC), present(crate::dimslam::ODOMETRY_TOPIC)) {
+        return Ok(Ok(Source { cloud_stream: cloud.clone(), odometry_stream: odometry.clone(), note: format!("the Map Editor's dimSLAM: its deskewed scans ({cloud}) and its odometry ({odometry})") }));
+    }
+    let point_times = crate::dimslam::has_point_times(recording, raw).unwrap_or(false);
+    if point_times && can_deskew {
+        return Ok(Err(raw.to_string()));
+    }
+    let why = if point_times { "no IMU to run dimSLAM with" } else { "its points carry no times" };
+    Ok(Ok(Source { cloud_stream: raw.to_string(), odometry_stream: options.odometry_stream.clone(), note: format!("{raw} as recorded, not deskewed ({why}): each scan at the odometry interpolated to its stamp") }))
+}
+
+/// The pose at `t` along `trajectory` (sorted by time), interpolated between the samples either side; None outside it.
+pub fn interpolated(trajectory: &[(f64, Iso)], t: f64) -> Option<Iso> {
+    let after = trajectory.partition_point(|(at, _)| *at < t);
+    match (after.checked_sub(1).map(|i| &trajectory[i]), trajectory.get(after)) {
+        (_, Some((at, pose))) if *at == t => Some(*pose),
+        (Some((a, from)), Some((b, to))) => Some(crate::tf::interpolate(from, to, (t - a) / (b - a))),
+        _ => None,
+    }
 }
 
 /// The Odometry stream whose child frame is `frame` (the GSC pair of a lidar), preferring one that isn't a corrected copy.
@@ -186,6 +235,24 @@ pub fn odometry_for(recording: &Recording, frame: &str) -> Result<Option<String>
     Ok(found.into_iter().next())
 }
 
+/// The one Odometry stream that names no child frame (the M20 vendor's /slam_odom), when there's exactly one.
+fn unnamed_odometry(recording: &Recording) -> Result<Option<String>> {
+    let mut found = Vec::new();
+    for stream in recording.streams()?.iter().filter(|s| s.kind == dimos_recording::Kind::Odometry && s.count > 0 && !s.name.ends_with("_corrected")) {
+        let mut child = None;
+        recording.for_each(&stream.name, |_, message, _| {
+            if let Message::Odometry(odometry) = message {
+                child = Some(odometry.child_frame_id.trim_start_matches('/').to_string());
+            }
+            Ok(false)
+        })?;
+        if child.as_deref() == Some("") {
+            found.push(stream.name.clone());
+        }
+    }
+    Ok(if found.len() == 1 { found.pop() } else { None })
+}
+
 /// GSC's keyframes over `options`' lidar + odometry, placed by `tree` in `world_frame` (the corrected tf), with their
 /// pose graph (loop closures found by `pgo`'s loop search at the placed poses), descriptors and the landmarks.
 pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &str, options: &PremapOptions, pgo: &PgoConfig, tf_tolerance: f64, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<Premap> {
@@ -205,7 +272,10 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         // the lidar's own odometry, else the body's (a stream of two lidars, e.g. the M20's, has only the body's)
         let found = match odometry_for(recording, &cloud_frame)? {
             Some(found) => Some(found),
-            None => odometry_for(recording, body_frame)?,
+            None => match odometry_for(recording, body_frame)? {
+                Some(found) => Some(found),
+                None => unnamed_odometry(recording)?,
+            },
         };
         found.with_context(|| format!("no Odometry stream has {cloud_frame} ({cloud_stream}'s frame) or the body frame {body_frame} as its child: name the odometry GSC reads (odometryStream)"))?
     } else {
@@ -213,11 +283,13 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
     };
     let mut trajectory: Vec<(f64, Iso)> = Vec::new();
     let (mut child, mut odometry_frame) = (String::new(), String::new());
+    // on the header stamps (the clock tf places by), the log time only for an unstamped message
     recording.for_each(&odometry_stream, |ts, message, _| {
         if let Message::Odometry(odometry) = message {
             child = odometry.child_frame_id.trim_start_matches('/').to_string();
             odometry_frame = odometry.header.frame_id.trim_start_matches('/').to_string();
-            trajectory.push((ts, iso(odometry.pose.position, odometry.pose.orientation)));
+            let stamp = odometry.header.ts();
+            trajectory.push((if stamp > 0.0 { stamp } else { ts }, iso(odometry.pose.position, odometry.pose.orientation)));
         }
         Ok(true)
     })?;
@@ -229,6 +301,10 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
     // cloud moved into it through the static mount from its own frame
     let frame = options.body_frame.trim_start_matches('/').to_string();
     let start = trajectory[0].0;
+    // an odometry that names no child (the M20 vendor's) moves the body the scans' frame is mounted on
+    if child.is_empty() {
+        child = crate::dimslam::static_root(tree, &cloud_frame);
+    }
     let body_in_child = tree.lookup(&child, &frame, start, f64::INFINITY).with_context(|| format!("tf has no mount between {child} ({odometry_stream}'s child) and the body frame {frame}"))?;
     for (_, pose) in trajectory.iter_mut() {
         *pose *= body_in_child;
@@ -240,7 +316,7 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
     let mut gsc = dimos_gsc_pgo::gsc_pgo::GscPgo::new(gsc_config(options));
     let mut made: Vec<(f64, Iso, Vec<[f32; 3]>)> = Vec::new();
     let mut scans = 0usize;
-    let mut cursor = 0usize;
+    let mut outside = 0usize;
     recording.for_each(&cloud_stream, |ts, message, _| {
         scans += 1;
         if scans % 32 == 0 {
@@ -250,14 +326,13 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
             }
         }
         let Message::Cloud(cloud) = message else { return Ok(true) };
-        // as pgo-eval: the newest odometry at or before the scan (its time is the keyframe's)
-        while cursor + 1 < trajectory.len() && trajectory[cursor + 1].0 <= ts {
-            cursor += 1;
-        }
-        let (odometry_ts, local) = trajectory[cursor];
-        if odometry_ts > ts {
+        // the odometry interpolated to the scan's stamp (its time is the keyframe's): a deskewed scan's stamp is its
+        // end, where its points are; a raw one's is its sweep's (stamped) time
+        let odometry_ts = if cloud.ts > 0.0 { cloud.ts } else { ts };
+        let Some(local) = interpolated(&trajectory, odometry_ts) else {
+            outside += 1;
             return Ok(true);
-        }
+        };
         let scan_frame = cloud.frame_id.trim_start_matches('/');
         if !mounts.contains_key(scan_frame) {
             let cloud_in_body = tree.lookup(&frame, scan_frame, start, f64::INFINITY).with_context(|| format!("{cloud_stream} has scans in {scan_frame} and tf has no mount from it to the body frame {frame}"))?;
@@ -333,7 +408,7 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         .collect();
 
     let landmarks = landmarks(recording, tree, world_frame, map, options, tf_tolerance)?;
-    Ok(Premap { world_frame: world_frame.to_string(), frame, cloud_stream, odometry_stream, odometry_frame, scans, unplaced, max_range_m, keyframes, edges, landmarks })
+    Ok(Premap { world_frame: world_frame.to_string(), frame, cloud_stream, odometry_stream, odometry_frame, scans, unplaced, outside_odometry: outside, max_range_m, keyframes, edges, landmarks })
 }
 
 /// Each grouped AprilTag sighting (`april_tags`) placed in the world frame through the corrected tf at its time.
@@ -803,5 +878,53 @@ mod tests {
         assert!(format!("{error:#}").contains("side_lidar"), "{error:#}");
         let error = crate::correct::for_each_scan(&recording, &tree, &plan, &correct_options, &mut |_, _| {}, &AtomicBool::new(false), |_| Ok(())).unwrap_err();
         assert!(format!("{error:#}").contains("side_lidar"), "{error:#}");
+    }
+
+    /// The odometry between two samples is interpolated to the scan's stamp, never the newest one before it.
+    #[test]
+    fn a_scan_takes_the_odometry_at_its_stamp() {
+        let at = |x: f64, yaw: f64| Iso::from_parts(Translation3::new(x, 0.0, 0.0), UnitQuaternion::from_euler_angles(0.0, 0.0, yaw));
+        let trajectory = vec![(10.0, at(0.0, 0.0)), (10.1, at(0.1, 0.2))];
+        let mid = interpolated(&trajectory, 10.025).unwrap();
+        assert!((mid.translation.x - 0.025).abs() < 1e-9 && (mid.rotation.euler_angles().2 - 0.05).abs() < 1e-9);
+        assert_eq!(interpolated(&trajectory, 10.1), Some(at(0.1, 0.2)));
+        assert_eq!((interpolated(&trajectory, 9.99), interpolated(&trajectory, 10.2)), (None, None));
+    }
+
+    /// The premap's scans: named ones first, then dimSLAM's deskewed ones (the stack's deskewed_cloud, then the Map
+    /// Editor's /dimslam_lidar + /dimslam_odometry), else the raw scans, which dimSLAM should deskew when their points
+    /// carry times and it can run.
+    #[test]
+    fn the_premap_builds_from_dimslams_deskewed_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let timed = |ts: f64| {
+            let mut cloud = lcm::decode_point_cloud2(&encode_xyz_cloud(&Header::at(ts, "lidar"), &[[1.0, 0.0, 0.0]], None)).unwrap();
+            cloud.fields.push(lcm::PointField { name: "offset_time".into(), offset: cloud.point_step, datatype: 6, count: 1 });
+            cloud.point_step += 4;
+            cloud.row_step = cloud.point_step;
+            cloud.data.extend(5_000_000u32.to_le_bytes());
+            lcm::encode_point_cloud2(&cloud)
+        };
+        let odometry = encode_odometry(&Odometry { header: Header::at(1.0, "odom"), child_frame_id: "base_link".into(), pose: pose_of(&Iso::identity()) });
+        let write = |name: &str, extra: Vec<(&str, &str, &str, f64, Vec<u8>)>| {
+            let path = dir.path().join(name);
+            let mut messages: Vec<(&str, &str, &str, f64, Vec<u8>)> = vec![("/lidar", "lcm", lcm::POINT_CLOUD2_TYPE, 1.0, timed(1.0)), ("/odom", "lcm", lcm::ODOMETRY_TYPE, 1.0, odometry.clone())];
+            messages.extend(extra);
+            mcap_io::write_fixture(&path, &messages);
+            Recording::open(&path).unwrap()
+        };
+        let options = PremapOptions::default();
+        let raw = write("raw.mcap", vec![]);
+        assert_eq!(pick_source(&raw, &options, "/lidar", true).unwrap(), Err("/lidar".to_string()), "timed points + an IMU: dimSLAM first");
+        let as_is = pick_source(&raw, &options, "/lidar", false).unwrap().unwrap();
+        assert!(as_is.cloud_stream == "/lidar" && as_is.note.contains("no IMU"), "{as_is:?}");
+        let cloud = encode_xyz_cloud(&Header::at(1.1, "lidar"), &[[1.0, 0.0, 0.0]], None);
+        let editor = write("editor.mcap", vec![(crate::dimslam::CLOUD_TOPIC, "lcm", lcm::POINT_CLOUD2_TYPE, 1.1, cloud.clone()), (crate::dimslam::ODOMETRY_TOPIC, "lcm", lcm::ODOMETRY_TYPE, 1.1, odometry.clone())]);
+        let source = pick_source(&editor, &options, "/lidar", true).unwrap().unwrap();
+        assert_eq!((source.cloud_stream.as_str(), source.odometry_stream.as_str()), (crate::dimslam::CLOUD_TOPIC, crate::dimslam::ODOMETRY_TOPIC));
+        let stack = write("stack.mcap", vec![("/deskewed_cloud", "lcm", lcm::POINT_CLOUD2_TYPE, 1.1, cloud.clone()), (crate::dimslam::CLOUD_TOPIC, "lcm", lcm::POINT_CLOUD2_TYPE, 1.1, cloud)]);
+        assert_eq!(pick_source(&stack, &options, "/lidar", true).unwrap().unwrap().cloud_stream, "/deskewed_cloud");
+        let named = PremapOptions { cloud_stream: "/lidar".into(), ..Default::default() };
+        assert_eq!(pick_source(&stack, &named, "/lidar", true).unwrap().unwrap().cloud_stream, "/lidar");
     }
 }

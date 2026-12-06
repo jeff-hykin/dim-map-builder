@@ -99,6 +99,9 @@ pub struct PremapRecord {
     pub loop_edges: usize,
     pub landmarks: usize,
     pub max_range_m: f64,
+    /// which scans it was built from (premap::pick_source: dimSLAM's deskewed scans, or raw ones and why)
+    #[serde(default)]
+    pub scans_from: String,
     /// when the corrected tf it was placed with was made
     pub tf_at: Option<f64>,
     pub scan_context_source: String,

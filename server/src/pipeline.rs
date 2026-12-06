@@ -102,9 +102,15 @@ pub fn run_tags(path: &Path, map: &str, options: &TagOptions, share: Share, canc
 /// dimSLAM: odometry from the recording's lidar + IMU (mapping::dimslam), written into it in place, recorded.
 /// Its deskewed scans are spooled through the data dir's `work` folder while it reads.
 pub fn run_odometry(data_dir: &Path, path: &Path, map: &str, share: Share, cancel: &AtomicBool) -> Result<OdometryRecord> {
+    run_dimslam(data_dir, path, map, false, share, cancel)
+}
+
+/// dimSLAM over the recording's lidar and IMU, written back in place (mapping::dimslam::write). `deskew`: whatever
+/// odometry the recording has (to deskew the scans and pose them by dimSLAM's own trajectory), else only when it has none.
+pub fn run_dimslam(data_dir: &Path, path: &Path, map: &str, deskew: bool, share: Share, cancel: &AtomicBool) -> Result<OdometryRecord> {
     let recording = Recording::open(path)?;
     let streams = recording.streams()?;
-    let inputs = dimslam::inputs(&streams, |s| s.count > 0).context("dimSLAM needs a lidar and an IMU, in a recording with no odometry yet")?;
+    let inputs = if deskew { dimslam::deskew_inputs(&streams, |s| s.count > 0).context("dimSLAM needs a lidar and an IMU")? } else { dimslam::inputs(&streams, |s| s.count > 0).context("dimSLAM needs a lidar and an IMU, in a recording with no odometry yet")? };
     let tree = mapping::frames::tf_tree(&recording)?;
     let spool = (recording.format() == dimos_recording::Format::Mcap).then(|| TempDir(data_dir.join("work").join(format!("dimslam-{}", (now_seconds() * 1000.0) as u64))));
     if let Some(dir) = &spool {
@@ -120,7 +126,8 @@ pub fn run_odometry(data_dir: &Path, path: &Path, map: &str, share: Share, cance
     share.send(Progress { overall: Some(0.92), stage: "dimSLAM: writing the odometry into the recording".into(), stage_index: 0, stage_count: 1, done: 0, total: 1, note: format!("{} poses", estimate.poses.len()) });
     let written = dimslam::write(path, &tree, &estimate, spool_file.as_deref(), generation())?;
     let mut notes = estimate.notes();
-    notes.push(format!("dimSLAM: {} → {} on the tf, {} on {}{}", written.parent, written.child, written.poses, dimslam::ODOMETRY_TOPIC, if written.clouds > 0 { format!(", {} deskewed scans on {}", written.clouds, dimslam::CLOUD_TOPIC) } else { String::new() }));
+    let tf = if written.on_tf { format!("{} → {} on the tf", written.parent, written.child) } else { format!("{} → {} not on the tf (the recording's own odometry moves the lidar)", written.parent, written.child) };
+    notes.push(format!("dimSLAM: {tf}, {} on {}{}", written.poses, dimslam::ODOMETRY_TOPIC, if written.clouds > 0 { format!(", {} deskewed scans on {}", written.clouds, dimslam::CLOUD_TOPIC) } else { String::new() }));
     let record = OdometryRecord {
         at: now_seconds(),
         lidar: inputs.lidar,
@@ -368,11 +375,25 @@ pub fn run_premap(data_dir: &Path, path: &Path, map: &str, options: &PremapOptio
         share = share.part(0.6, 1.0, &[]);
         recording = Recording::open(path)?;
     }
-    let tf = state.tf.as_ref().context("no tf correction")?;
+    let tf = state.tf.clone().context("no tf correction")?;
+    // the scans: dimSLAM's deskewed ones (the stack's, or the Map Editor's, run now when the raw scans can be deskewed)
+    let can_deskew = |recording: &Recording| -> Result<bool> { Ok(dimslam::deskew_inputs(&recording.streams()?, |s| s.count > 0).is_some()) };
+    let source = match mapping::premap::pick_source(&recording, options, &tf.plan.cloud_stream, can_deskew(&recording)?)? {
+        Ok(source) => source,
+        Err(raw) => {
+            drop(recording);
+            run_dimslam(data_dir, path, map, true, share.part(0.0, 0.5, &[]), cancel)?;
+            share = share.part(0.5, 1.0, &[]);
+            recording = Recording::open(path)?;
+            mapping::premap::pick_source(&recording, options, &raw, false)?.map_err(|raw| anyhow::anyhow!("dimSLAM ran and {raw} still has no deskewed copy"))?
+        }
+    };
+    eprintln!("map builder: GSC premap of {} from {}", path.display(), source.note);
+    let asked = options.clone();
     let mut options = options.clone();
-    if options.cloud_stream.is_empty() {
-        options.cloud_stream = tf.plan.cloud_stream.clone();
-    }
+    options.cloud_stream = source.cloud_stream.clone();
+    options.odometry_stream = source.odometry_stream.clone();
+    let tf = &tf;
     let tree = mapping::frames::tf_tree(&recording)?;
     let computing = share.part(0.0, 0.95, &[0.7, 0.3]);
     let premap = mapping::premap::compute(&recording, &tree, &tf.plan.grandparent, map, &options, &tf.options.pgo, tf.options.tf_tolerance, &mut |p| computing.send(p), cancel)?;
@@ -384,7 +405,7 @@ pub fn run_premap(data_dir: &Path, path: &Path, map: &str, options: &PremapOptio
     mapping::premap::write(path, map, &premap, &options, generation())?;
     let record = PremapRecord {
         at: now_seconds(),
-        options,
+        options: asked,
         cloud_stream: premap.cloud_stream.clone(),
         odometry_stream: premap.odometry_stream.clone(),
         frame: premap.frame.clone(),
@@ -396,6 +417,7 @@ pub fn run_premap(data_dir: &Path, path: &Path, map: &str, options: &PremapOptio
         loop_edges: premap.edges.iter().filter(|e| e.is_loop).count(),
         landmarks: premap.landmarks.len(),
         max_range_m: premap.max_range_m,
+        scans_from: source.note.clone(),
         tf_at: Some(tf.at),
         scan_context_source: mapping::premap::SCAN_CONTEXT_SOURCE.to_string(),
     };

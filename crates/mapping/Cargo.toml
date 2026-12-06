@@ -27,7 +27,7 @@ dimos-recording = { path = "../dimos-recording" }
 # the ray-traced voxel map, from dimos main (move to crates.io once it is published there)
 dimos-voxel-ray-tracing = { git = "https://github.com/dimensionalOS/dimos", rev = "17fdb6b945da617acc37038297f0caa8b5297fac" }
 # lidar + IMU odometry (Generate's step 0): dimSLAM's filter; without CUVSLAM_SDK_DIR its cu_vslam_rs is the SDK-less stub
-dim_slam = { git = "https://github.com/dimensionalOS/dimSLAM", rev = "b6323a5f6e3781cae524fa905e031e285311bb51" }
+dim_slam = { git = "https://github.com/dimensionalOS/dimSLAM", rev = "374cffc88dbdf89d62b3082f4bb2c8d306d121c7" }
 # the ray tracer's Config derives this crate's Validate
 validator = "0.21"
 # GSC's Scan Context descriptor (the premap step's scan_context) and GSC itself (its keyframing, so the premap's keyframes

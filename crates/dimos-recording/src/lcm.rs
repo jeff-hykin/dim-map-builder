@@ -505,6 +505,19 @@ pub fn encode_xyz_cloud(header: &Header, points: &[[f32; 3]], intensity: Option<
     writer.bytes
 }
 
+/// Any PointCloud2 (its own fields, e.g. a lidar's per-point `offset_time`), as `encode_xyz_cloud` lays one out.
+pub fn encode_point_cloud2(cloud: &PointCloud2) -> Vec<u8> {
+    let mut writer = Writer::new(&POINT_CLOUD2_FINGERPRINT);
+    writer.i32(cloud.fields.len() as i32).i32(cloud.data.len() as i32).header(&cloud.header).i32(cloud.height as i32).i32(cloud.width as i32);
+    for field in &cloud.fields {
+        writer.string(&field.name).i32(field.offset as i32).u8(field.datatype).i32(field.count as i32);
+    }
+    writer.u8(cloud.is_bigendian as u8).i32(cloud.point_step as i32).i32(cloud.row_step as i32);
+    writer.bytes.extend_from_slice(&cloud.data);
+    writer.u8(cloud.is_dense as u8);
+    writer.bytes
+}
+
 pub fn encode_string(value: &str) -> Vec<u8> {
     let mut writer = Writer::new(&STRING_FINGERPRINT);
     writer.string(value);

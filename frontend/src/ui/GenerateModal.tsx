@@ -368,6 +368,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     const premapStatus = premap?.present && premap.record
         ? <>
             {`${premap.record.keyframes.toLocaleString()} keyframes of ${premap.record.frame} (${premap.record.cloudStream} + ${premap.record.odometryStream}) in ${premap.record.worldFrame} · ${premap.record.odometryEdges} odometry + ${premap.record.loopEdges} loop edges · ${premap.record.landmarks} tag landmarks · ring range ${premap.record.maxRangeM.toFixed(1)} m · ${when(premap.record.at)}`}
+            {premap.record.scansFrom ? <div>{`scans: ${premap.record.scansFrom}`}</div> : null}
             {premap.stale ? <> <Badge tone="warn">the tf changed since</Badge></> : null}
         </>
         : "not in the recording yet"

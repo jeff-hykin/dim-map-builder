@@ -96,7 +96,7 @@
                         outputHashes = {
                             "dimos-voxel-ray-tracing-0.1.0" = "sha256-GFdIBvweICBNyEaHPcI2WS6O534NpZk6cnwrtvDDu78=";
                             "dimos-module-0.1.0" = "sha256-6ikqdS3sroOJGI4WGuSyFx2yZjtJ+4Qgt+IGlkFl+qA=";
-                            "dim_slam-0.1.0" = "sha256-YKQnF4/QE3j7Gp+aGoA3yx8zH2n8UbsHQ4P8bi3GV68=";
+                            "dim_slam-0.1.0" = "sha256-1k7BlI/MxP22vkwJL8yeqe2hA/gDHLVL1FNPHiy6JVo=";
                             "lcm-msgs-0.1.0" = "sha256-GGkx4Mn6NYP6KZecmoRLKGWIih/+y8OgNn12DeXX6n8=";
                             "dimos-gsc-pgo-0.1.0" = "sha256-ievaXhdqLdTHDc83wzduv8JlMXkuh+aOJ/VP4VBhfGw=";
                         };

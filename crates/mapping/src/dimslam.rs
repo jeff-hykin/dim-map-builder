@@ -1,29 +1,28 @@
-//! dimSLAM over a recording that has a lidar and an IMU but nothing placing the lidar's scans (no odometry, and
-//! every tf edge above the lidar static): dimSLAM's filter (`dim_slam::DimSlamCore`, lidar + IMU only), fed the
-//! recording's own messages, writes the odometry back in place the way lite_record's post_process does:
-//! - `odom → <root>` on the tf (root: the top of the static tree the lidar hangs from, `base_link` here), so the
-//!   static edges below it place every sensor,
-//! - the same poses as nav_msgs.Odometry on `/dimslam_odometry`,
-//! - in an .mcap, the scans motion-compensated on `/dimslam_lidar`, its channel naming the raw lidar in
-//!   `derived_from` so the map build takes it instead. dimSLAM publishes one pose per scan, at the scan's end, and
-//!   gives back no points: each point is moved to the scan's end along the poses interpolated between the previous
-//!   scan's end and this one's (the pose's own twist when there is no previous pose that close), by its own time.
+//! dimSLAM over a recording's lidar (every lidar on its stream, e.g. the M20's front + rear) and one IMU:
+//! dimSLAM's filter (`dim_slam::DimSlamCore`, lidar + IMU only), fed the recording's own messages, writes back in place
+//! the way lite_record's post_process does:
+//! - the body's poses (the root of the lidars' static tree, `base_link` here) as nav_msgs.Odometry on
+//!   `/dimslam_odometry`,
+//! - `odom → <root>` on the tf when nothing moved the lidar yet (a recording with its own odometry keeps its tf),
+//! - in an .mcap, dimSLAM's own deskewed scans (each in its lidar's frame at the scan's end) on `/dimslam_lidar`, its
+//!   channel naming the raw lidar in `derived_from` so the map build and the premap take it instead.
 //!
+//! It runs on a recording with no odometry (Generate step 0), and before the premap whenever the lidar's points carry
+//! their own times (their sweep is deskewed whatever odometry the recording has).
 //! Everything written is on the log clock (the lidar's header stamps moved by `clock::offset`), like the tf it joins.
 //! The IMU's accelerations go in as m/s²: m/s² (dimos, most drivers) is told from g (Livox's ROS driver) by their norm.
-//! The lidar → IMU extrinsic is tf's when tf connects the two frames, else a Mid-360's (its IMU inside the lidar).
+//! The IMU is placed by tf by its frame, as the stack's dimSLAM places it (stamped with its lidar's frame: at that lidar).
+//! A stream carrying several IMUs (one per Airy) drives the filter with the one whose gyro reads nearest zero.
 use crate::build::{Cancelled, Progress};
 use crate::tf::{iso, parts, Iso, TfTree};
 use anyhow::{bail, Context, Result};
 use dim_slam::nalgebra as slam_na;
-use dim_slam::odometry_fusion::lio_odometry::LioConfig;
-use dim_slam::{DimSlamCore, DimSlamCoreConfig, ImuConfig, ImuSample, LidarConfig, LidarScan};
+use dim_slam::{DeskewConfig, DeskewFrame, DimSlamCore, DimSlamCoreConfig, ImuConfig, ImuSample, LidarConfig, LidarScan};
 use dimos_recording::lcm::{self, Header, Odometry, Pose, PointCloud2};
 use dimos_recording::mcap_io::{DERIVED_FROM_KEY, GENERATION_KEY, LCM_TYPE_KEY};
 use dimos_recording::{Format, Kind, Recording, StreamInfo};
-use nalgebra::{Point3, Translation3, UnitQuaternion, Vector3};
 use serde::Serialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,10 +36,6 @@ const GRAVITY: f64 = 9.80665;
 const METRES_PER_SECOND_SQUARED_ABOVE: f64 = 4.0;
 /// IMU samples averaged to tell the units
 const UNIT_SAMPLES: usize = 200;
-/// imu ← lidar for a Livox Mid-360 (its IMU's place in the lidar, Livox's spec): when tf doesn't connect the two
-const MID360_LIDAR_IN_IMU: [f64; 3] = [-0.011, -0.02329, 0.04412];
-/// the filter runs a scan once the IMU passes its end, a scan or two behind: one held this long never gets a pose
-const PENDING_SECONDS: f64 = 5.0;
 
 /// dimSLAM's settings here: its defaults for one IMU and one lidar, whose frames `estimate` fills in.
 pub fn config() -> DimSlamCoreConfig {
@@ -68,6 +63,12 @@ pub fn inputs(streams: &[StreamInfo], has_messages: impl Fn(&StreamInfo) -> bool
     if streams.iter().any(|s| s.kind == Kind::Odometry && has_messages(s)) {
         return None;
     }
+    deskew_inputs(streams, has_messages)
+}
+
+/// The lidar and IMU dimSLAM would run on whatever odometry the recording has (to deskew the lidar's scans and pose
+/// them by its own trajectory), or None: no IMU or no lidar, as `inputs`.
+pub fn deskew_inputs(streams: &[StreamInfo], has_messages: impl Fn(&StreamInfo) -> bool) -> Option<Inputs> {
     let prefix = |name: &str| name.rsplit_once('/').map_or(String::new(), |(prefix, _)| prefix.to_string());
     let mut lidars: Vec<&StreamInfo> = streams.iter().filter(|s| s.kind == Kind::Cloud && s.derived_from.is_none() && !crate::frames::map_like(&s.name) && has_messages(s)).collect();
     lidars.sort_by_key(|s| std::cmp::Reverse(s.count));
@@ -95,22 +96,46 @@ pub fn moved_by_tf(tree: &TfTree, lidar_frame: &str) -> bool {
     false
 }
 
+/// The top of the static tree `frame` hangs from (following parents while their edge is static): the body the
+/// lidars are mounted on (`base_link`), not the world a recorded odometry moves it in. `frame` itself with no tf.
+pub fn static_root(tree: &TfTree, frame: &str) -> String {
+    let edges = tree.edges();
+    let mut at = frame.trim_start_matches('/').to_string();
+    for _ in 0..edges.len() {
+        match edges.iter().filter(|e| e.child == at).max_by_key(|e| e.samples) {
+            Some(edge) if edge.fixed => at = edge.parent.clone(),
+            _ => break,
+        }
+    }
+    at
+}
+
+/// The fastest the body moved, m/s: over each full round of the lidars (one scan of each), so two lidars' scans a
+/// millisecond apart don't make a speed out of their poses' noise.
+fn max_speed(poses: &[(f64, Iso)], lidars: usize) -> f64 {
+    let k = lidars.max(1);
+    poses.iter().zip(poses.iter().skip(k)).filter(|(a, b)| b.0 > a.0).map(|(a, b)| (b.1.translation.vector - a.1.translation.vector).norm() / (b.0 - a.0)).fold(0.0, f64::max)
+}
+
 /// What dimSLAM made of the recording.
 pub struct Estimate {
     pub inputs: Inputs,
-    pub lidar_frame: String,
+    /// every lidar on the stream (a stream can carry several, e.g. the M20's front + rear), in first-seen order
+    pub lidar_frames: Vec<String>,
     pub imu_frame: String,
-    /// imu ← lidar
-    pub extrinsic: Iso,
-    /// from tf (else a Mid-360's)
-    pub extrinsic_from_tf: bool,
+    /// the body dimSLAM estimates: the root of the lidars' static tree (the lidar itself with no tf)
+    pub body_frame: String,
+    /// body ← imu
+    pub imu_mount: Iso,
+    /// from tf (else at the first lidar: tf has no frame for it)
+    pub imu_mount_from_tf: bool,
     /// the IMU's accelerations were in m/s² (else g)
     pub acc_in_ms2: bool,
     /// the lidar's points carry their own times (else its scans are written as they are, not motion-compensated)
     pub point_times: bool,
     /// added to the lidar's header stamps to put them on the log clock
     pub clock_offset: f64,
-    /// the IMU's pose in odom at the end of each scan, on the lidar's clock
+    /// the body's pose in odom, one per scan at its end, on the lidar's clock
     pub poses: Vec<(f64, Iso)>,
     pub scans: usize,
     pub path_length: f64,
@@ -120,24 +145,28 @@ pub struct Estimate {
 
 impl Estimate {
     pub fn notes(&self) -> Vec<String> {
-        let [x, y, z] = parts(&self.extrinsic).0;
+        let [x, y, z] = parts(&self.imu_mount).0;
         let mut notes = vec![
             format!(
-                "dimSLAM: {} poses from {} scans of {} + {}, {:.1} m of path, start to end {:.2} m",
+                "dimSLAM: {} poses of {} from {} scans of {} ({}) + {}, {:.1} m of path, start to end {:.2} m",
                 self.poses.len(),
+                self.body_frame,
                 self.scans,
                 self.inputs.lidar,
+                self.lidar_frames.join(", "),
                 self.inputs.imu,
                 self.path_length,
                 self.start_to_end()
             ),
             format!(
-                "dimSLAM: IMU in {}, lidar → IMU ({:.3}, {:.3}, {:.3}) m {}",
+                "dimSLAM: IMU {} in {}, at ({:.3}, {:.3}, {:.3}) m in {} {}",
+                self.imu_frame,
                 if self.acc_in_ms2 { "m/s²" } else { "g" },
                 x,
                 y,
                 z,
-                if self.extrinsic_from_tf { "from tf" } else { "(a Mid-360's: tf doesn't connect the two)" }
+                self.body_frame,
+                if self.imu_mount_from_tf { "from tf" } else { "(at the first lidar: tf has no frame for it)" }
             ),
         ];
         if !self.point_times {
@@ -255,150 +284,112 @@ fn from_slam(pose: &slam_na::Isometry3<f64>) -> Iso {
     iso([t.x, t.y, t.z], [q.i, q.j, q.k, q.w])
 }
 
-/// A scan waiting for its pose: when it began and ended (ns, the lidar's clock), its points as the filter reads them.
-struct Pending {
-    begin: i64,
-    end: i64,
-    /// x, y, z, intensity, and the point's time after `begin` (ns)
-    points: Vec<([f32; 4], u32)>,
-}
-
-/// The scan's points the filter reads (Livox's low-confidence returns, the blind range and all but every
-/// `keep_every`th point left out, as its own thinning does), with their times and intensities.
-fn pending(scan: &LidarScan, lio: &LioConfig) -> Pending {
-    let points: Vec<([f32; 4], u32)> = dim_slam::odometry_fusion::surface_points(scan, lio.min_range, lio.keep_every)
-        .iter()
-        // surface_points carries the intensity times 255 and the time in ms
-        .map(|p| ([p.position[0], p.position[1], p.position[2], p.reflectivity / 255.0], (p.time_ms as f64 * 1e6).round().max(0.0) as u32))
-        .collect();
-    let last = scan.offsets_ns.iter().copied().max().unwrap_or(0) as i64;
-    Pending { begin: scan.timestamp_ns, end: scan.timestamp_ns + last, points }
-}
-
-/// The body's motion from the scan's end back to `dt` seconds before it: interpolated along `from` (an earlier pose,
-/// `span` seconds before the end) to `to` when there is one, else the end's twist held constant (body frame).
-fn back_from_end(to: &Iso, from: Option<(&Iso, f64)>, twist: (Vector3<f64>, Vector3<f64>), dt: f64) -> Iso {
-    match from {
-        Some((from, span)) => {
-            let s = 1.0 - dt / span;
-            let turn = (from.rotation.inverse() * to.rotation).scaled_axis();
-            let rotation = from.rotation * UnitQuaternion::from_scaled_axis(turn * s);
-            let translation = from.translation.vector + (to.translation.vector - from.translation.vector) * s;
-            to.inverse() * Iso::from_parts(Translation3::from(translation), rotation)
-        }
-        None => {
-            let (linear, angular) = twist;
-            Iso::from_parts(Translation3::from(-linear * dt), UnitQuaternion::from_scaled_axis(-angular * dt))
+/// The scans' frames in first-seen order (from the first `count` scans) and whether their points carry times.
+fn lidar_frames(recording: &Recording, stream: &str, count: usize) -> Result<(Vec<String>, bool)> {
+    let head = first_messages(recording, stream, count, dimos_recording::decode_point_cloud2)?;
+    let (_, first) = head.first().with_context(|| format!("no readable scan on {stream}"))?;
+    let point_times = lidar_scan(first, "").map(|scan| !scan.offsets_ns.is_empty()).unwrap_or(false);
+    let mut frames: Vec<String> = Vec::new();
+    for (_, cloud) in &head {
+        let frame = cloud.header.frame_id.trim_start_matches('/');
+        let frame = if frame.is_empty() { "lidar" } else { frame };
+        if !frames.iter().any(|f| f == frame) {
+            frames.push(frame.to_string());
         }
     }
+    Ok((frames, point_times))
 }
 
-/// `scan`'s points moved to its end (in the lidar's frame): each along the IMU's motion between its own time and the
-/// end. `previous`: the pose before this one, when it is no more than a scan back.
-fn deskew(scan: &Pending, end: &Iso, previous: Option<(&Iso, f64)>, twist: (Vector3<f64>, Vector3<f64>), extrinsic: &Iso) -> Vec<[f32; 4]> {
-    let lidar_in_imu_inverse = extrinsic.inverse();
-    let span = (scan.end - scan.begin) as f64 / 1e9;
-    let mut cached: Option<(u32, Iso)> = None;
-    scan.points
-        .iter()
-        .map(|&([x, y, z, intensity], offset)| {
-            let motion = match cached {
-                Some((at, motion)) if at == offset => motion,
-                _ => {
-                    let dt = span - offset as f64 / 1e9;
-                    let motion = lidar_in_imu_inverse * back_from_end(end, previous, twist, dt) * extrinsic;
-                    cached = Some((offset, motion));
-                    motion
-                }
-            };
-            let q = motion * Point3::new(x as f64, y as f64, z as f64);
-            [q.x as f32, q.y as f32, q.z as f32, intensity]
-        })
-        .collect()
+/// Whether the lidar stream's points carry their own times (dimSLAM can deskew its scans).
+pub fn has_point_times(recording: &Recording, stream: &str) -> Result<bool> {
+    Ok(lidar_frames(recording, stream, 1)?.1)
 }
 
-/// Runs dimSLAM over `inputs` (one read of the recording), reporting progress; `spool`, when given, collects the
-/// deskewed scans (in the lidar's frame, at each scan's end on the lidar's clock) for `write`.
+/// The IMU dimSLAM drives the filter with when the stream carries several (the M20's two Airys each send theirs on
+/// one stream): the one whose gyro reads nearest zero over its first samples (the least bias), samples in arrival order.
+fn pick_imu(head: &[(f64, dimos_recording::lcm::Imu)]) -> Option<String> {
+    let mut gyro: BTreeMap<String, (f64, usize, usize)> = BTreeMap::new();
+    for (order, (_, imu)) in head.iter().enumerate() {
+        let frame = imu.header.frame_id.trim_start_matches('/').to_string();
+        let entry = gyro.entry(frame).or_insert((0.0, 0, order));
+        entry.0 += imu.angular_velocity.iter().map(|w| w * w).sum::<f64>().sqrt();
+        entry.1 += 1;
+    }
+    gyro.into_iter().min_by(|a, b| (a.1 .0 / a.1 .1 as f64).total_cmp(&(b.1 .0 / b.1 .1 as f64)).then(a.1 .2.cmp(&b.1 .2))).map(|(frame, _)| frame)
+}
+
+/// Runs dimSLAM over `inputs` (one read of the recording), every lidar on the stream and one IMU, reporting progress;
+/// `spool`, when given, collects dimSLAM's own deskewed scans (each in its lidar's frame at the scan's end, on the
+/// lidar's clock) for `write`.
 pub fn estimate(recording: &Recording, tree: &TfTree, inputs: &Inputs, config: &DimSlamCoreConfig, spool: Option<&Path>, report: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<Estimate> {
-    let first_scan = first_messages(recording, &inputs.lidar, 1, dimos_recording::decode_point_cloud2)?;
-    let (_, first_scan) = first_scan.first().with_context(|| format!("no readable scan on {}", inputs.lidar))?;
-    let lidar_frame = first_scan.header.frame_id.trim_start_matches('/').to_string();
-    let imu_head = first_messages(recording, &inputs.imu, UNIT_SAMPLES, dimos_recording::decode_imu)?;
-    let (_, first_imu) = imu_head.first().with_context(|| format!("no readable message on {}", inputs.imu))?;
-    let imu_frame = first_imu.header.frame_id.trim_start_matches('/').to_string();
-    let norm = imu_head.iter().map(|(_, m)| m.linear_acceleration.iter().map(|a| a * a).sum::<f64>().sqrt()).sum::<f64>() / imu_head.len() as f64;
+    let (lidar_frames, point_times) = lidar_frames(recording, &inputs.lidar, 64)?;
+    let imu_head = first_messages(recording, &inputs.imu, UNIT_SAMPLES * 4, dimos_recording::decode_imu)?;
+    let imu_frame = pick_imu(&imu_head).with_context(|| format!("no readable message on {}", inputs.imu))?;
+    let own: Vec<&dimos_recording::lcm::Imu> = imu_head.iter().map(|(_, m)| m).filter(|m| m.header.frame_id.trim_start_matches('/') == imu_frame).collect();
+    let norm = own.iter().map(|m| m.linear_acceleration.iter().map(|a| a * a).sum::<f64>().sqrt()).sum::<f64>() / own.len().max(1) as f64;
     let acc_in_ms2 = norm > METRES_PER_SECOND_SQUARED_ABOVE;
     let to_ms2 = if acc_in_ms2 { 1.0 } else { GRAVITY };
-    let point_times = lidar_scan(first_scan, "").map(|scan| !scan.offsets_ns.is_empty()).unwrap_or(false);
 
-    let from_tf = (lidar_frame != imu_frame).then(|| tree.lookup(&imu_frame, &lidar_frame, first_scan.header.ts(), f64::INFINITY)).flatten();
-    let extrinsic = from_tf.unwrap_or_else(|| iso(MID360_LIDAR_IN_IMU, [0.0, 0.0, 0.0, 1.0]));
-    // the filter's own frame names: the IMU is its body, the lidar mounted in it by the extrinsic (a lidar and IMU
-    // both stamped with one frame are still two places)
-    let slam_lidar = if lidar_frame.is_empty() { "lidar".to_string() } else { lidar_frame.clone() };
-    let slam_imu = if imu_frame.is_empty() || imu_frame == slam_lidar { format!("{slam_lidar}_imu") } else { imu_frame.clone() };
+    // the body: the root of the lidars' static tree; every lidar placed in it by tf
+    let first_lidar = lidar_frames[0].clone();
+    let body_frame = static_root(tree, &first_lidar);
+    let at = |frame: &str| -> Option<Iso> { if frame == body_frame { Some(Iso::identity()) } else { tree.lookup(&body_frame, frame, 0.0, f64::INFINITY) } };
+    let mut in_body: BTreeMap<String, Iso> = BTreeMap::new();
+    for frame in &lidar_frames {
+        let mount = at(frame).with_context(|| format!("{} has scans in {frame} and tf doesn't connect it to {body_frame} (where {first_lidar} is)", inputs.lidar))?;
+        in_body.insert(frame.clone(), mount);
+    }
+    // the IMU where tf puts its frame, as the stack's dimSLAM does (stamped with a lidar's frame: at that lidar); a frame
+    // tf doesn't have (or none) is taken to be the first lidar's
+    let (imu_mount, imu_mount_from_tf) = match at(&imu_frame).filter(|_| !imu_frame.is_empty()) {
+        Some(mount) => (mount, true),
+        None => (in_body[&first_lidar], false),
+    };
+    // the filter's own name for it: a lidar and an IMU stamped with one frame are still two sensors
+    let slam_imu = if imu_frame.is_empty() || lidar_frames.contains(&imu_frame) { format!("{}_imu", if imu_frame.is_empty() { &first_lidar } else { &imu_frame }) } else { imu_frame.clone() };
+    in_body.insert(slam_imu.clone(), imu_mount);
+    in_body.insert(body_frame.clone(), Iso::identity());
+
     let mut config = config.clone();
     config.odom_frame_id = ODOM_FRAME.to_string();
-    config.output_frame_id = slam_imu.clone();
-    if config.imus.is_empty() {
-        config.imus.push(ImuConfig::default());
-    }
-    if config.lidars.is_empty() {
-        config.lidars.push(LidarConfig::default());
-    }
-    config.imus.truncate(1);
-    config.lidars.truncate(1);
-    config.imus[0].frame_id = slam_imu.clone();
-    config.lidars[0].frame_id = slam_lidar.clone();
+    config.output_frame_id = body_frame.clone();
+    let imu_config = config.imus.first().cloned().unwrap_or_default();
+    config.imus = vec![ImuConfig { frame_id: slam_imu.clone(), ..imu_config }];
+    let lidar_config = config.lidars.first().cloned().unwrap_or_default();
+    config.lidars = lidar_frames.iter().map(|frame| LidarConfig { frame_id: frame.clone(), ..lidar_config.clone() }).collect();
+    config.deskew = DeskewConfig { enabled: spool.is_some(), frame: DeskewFrame::Lidar, voxel: 0.0 };
     let mut slam = DimSlamCore::new(config).map_err(|e| anyhow::anyhow!("dimSLAM's config: {e}"))?;
-    // tf as the filter asks it: the lidar ← its body (the IMU)
-    let imu_in_lidar = to_slam(&extrinsic.inverse());
-    let mount = |parent: &str, child: &str| (parent == slam_lidar && child == slam_imu).then_some(imu_in_lidar);
-    let lio = LioConfig::default();
+    // tf as the filter asks it, between any two of the body, the lidars and the IMU
+    let mount = |parent: &str, child: &str| -> Option<slam_na::Isometry3<f64>> { Some(to_slam(&(in_body.get(parent)?.inverse() * in_body.get(child)?))) };
 
     let mut spool = spool.map(|path| std::fs::File::create(path).map(BufWriter::new)).transpose().context("the deskewed scans' spool")?;
-    let deskewing = spool.is_some();
-    let mut waiting: VecDeque<Pending> = VecDeque::new();
     let mut poses: Vec<(f64, Iso)> = Vec::new();
     let mut offsets: Vec<(f64, f64)> = Vec::new();
     let mut scans = 0usize;
     let mut path_length = 0.0;
-    let mut max_speed: f64 = 0.0;
     let stage = format!("{STAGE} from {} + {}", inputs.lidar, inputs.imu);
     let progress = std::cell::Cell::new((0u64, 1u64));
     let started = std::time::Instant::now();
     let mut last_report = std::time::Instant::now();
     let mut failure: Option<anyhow::Error> = None;
-    // the newest pose the filter published, placed with its scan (deskewed onto the spool)
-    let mut take = |slam: &mut DimSlamCore, waiting: &mut VecDeque<Pending>, poses: &mut Vec<(f64, Iso)>, path_length: &mut f64, max_speed: &mut f64| -> Result<()> {
-        let Some(published) = slam.maybe_publish() else { return Ok(()) };
-        let at = published.timestamp_ns;
-        let ts = at as f64 / 1e9;
-        let pose = from_slam(&published.pose);
+    let lidar_index: BTreeMap<String, u8> = lidar_frames.iter().enumerate().map(|(i, f)| (f.clone(), i as u8)).collect();
+    // every pose the filter published and every scan it deskewed, as they come
+    let mut take = |slam: &mut DimSlamCore, poses: &mut Vec<(f64, Iso)>, path_length: &mut f64| -> Result<()> {
+        for published in slam.take_published() {
+            let ts = published.timestamp_ns as f64 / 1e9;
+            let pose = from_slam(&published.pose);
+            if let Some((_, last)) = poses.last() {
+                *path_length += (pose.translation.vector - last.translation.vector).norm();
+            }
+            poses.push((ts, pose));
+        }
         if let Some(w) = spool.as_mut() {
-            // its scan: the one ending nearest the pose, of those begun by then (any before it got no pose)
-            let mine = waiting.iter().enumerate().filter(|(_, s)| s.begin <= at).min_by_key(|(_, s)| (s.end - at).abs()).map(|(i, _)| i);
-            if let Some(index) = mine {
-                waiting.drain(..index);
-                let scan = waiting.pop_front().expect("found above");
-                let span = (scan.end - scan.begin) as f64 / 1e9;
-                // the previous pose interpolates across this scan when it is at most a scan back from its start
-                let previous = poses.last().filter(|(t, _)| span > 0.0 && ts - t <= 2.0 * span).map(|(t, p)| (p, ts - t));
-                let (l, a) = (published.twist.linear, published.twist.angular);
-                let twist = (Vector3::new(l.x, l.y, l.z), Vector3::new(a.x, a.y, a.z));
-                spool_scan(w, ts, &deskew(&scan, &pose, previous, twist, &extrinsic))?;
-            } else {
-                spool_scan(w, ts, &[])?;
+            for scan in slam.take_deskewed() {
+                let lidar = lidar_index.get(&scan.lidar_frame_id).copied().unwrap_or(0);
+                let points: Vec<[f32; 4]> = scan.cloud.points.iter().zip(scan.intensities.iter().chain(std::iter::repeat(&0.0))).map(|(p, i)| [p[0] as f32, p[1] as f32, p[2] as f32, *i]).collect();
+                spool_scan(w, scan.cloud.timestamp_ns as f64 / 1e9, lidar, &points)?;
             }
         }
-        if let Some((t, last)) = poses.last() {
-            let step = (pose.translation.vector - last.translation.vector).norm();
-            *path_length += step;
-            if ts > *t {
-                *max_speed = max_speed.max(step / (ts - t));
-            }
-        }
-        poses.push((ts, pose));
         Ok(())
     };
     let on_progress = |done: u64, total: u64| progress.set((done, total));
@@ -409,32 +400,27 @@ pub fn estimate(recording: &Recording, tree: &TfTree, inputs: &Inputs, config: &
         }
         if which == 1 {
             let Ok(imu) = dimos_recording::decode_imu(encoding, payload) else { return Ok(true) };
+            if imu.header.frame_id.trim_start_matches('/') != imu_frame {
+                return Ok(true);
+            }
             let [gx, gy, gz] = imu.angular_velocity;
             let [ax, ay, az] = imu.linear_acceleration.map(|a| a * to_ms2);
             let sample = ImuSample { timestamp_ns: stamp_ns(&imu.header), frame_id: slam_imu.clone(), angular_velocity: slam_na::Vector3::new(gx, gy, gz), linear_acceleration: slam_na::Vector3::new(ax, ay, az) };
             slam.handle_imu(&sample, &mount);
         } else {
             let Ok(cloud) = dimos_recording::decode_point_cloud2(encoding, payload) else { return Ok(true) };
-            // one lidar, one extrinsic: a stream mixing lidars (the M20's front + rear) can't be fed to it as one
-            let scan_frame = cloud.header.frame_id.trim_start_matches('/');
-            if scan_frame != lidar_frame {
-                failure = Some(anyhow::anyhow!("dimSLAM takes one lidar and {} mixes {lidar_frame} and {scan_frame} scans", inputs.lidar));
+            let frame = cloud.header.frame_id.trim_start_matches('/');
+            let frame = if frame.is_empty() { "lidar" } else { frame };
+            if !lidar_index.contains_key(frame) {
+                failure = Some(anyhow::anyhow!("{} has scans in {frame}, which its first scans didn't show: dimSLAM was set up for {}", inputs.lidar, lidar_frames.join(", ")));
                 return Ok(false);
             }
-            let Ok(scan) = lidar_scan(&cloud, &slam_lidar) else { return Ok(true) };
+            let Ok(scan) = lidar_scan(&cloud, frame) else { return Ok(true) };
             offsets.push((log, cloud.header.ts()));
-            if deskewing {
-                let held = pending(&scan, &lio);
-                let newest = held.begin;
-                waiting.push_back(held);
-                while waiting.front().is_some_and(|s| (newest - s.begin) as f64 / 1e9 > PENDING_SECONDS) {
-                    waiting.pop_front();
-                }
-            }
             slam.handle_cloud(&scan, &mount);
             scans += 1;
         }
-        if let Err(error) = take(&mut slam, &mut waiting, &mut poses, &mut path_length, &mut max_speed) {
+        if let Err(error) = take(&mut slam, &mut poses, &mut path_length) {
             failure = Some(error);
             return Ok(false);
         }
@@ -455,12 +441,14 @@ pub fn estimate(recording: &Recording, tree: &TfTree, inputs: &Inputs, config: &
     if poses.is_empty() {
         bail!("dimSLAM made no poses from {} + {} ({scans} scans): is {} the lidar the IMU {} is in?", inputs.lidar, inputs.imu, inputs.lidar, inputs.imu);
     }
+    let max_speed = max_speed(&poses, lidar_frames.len());
     Ok(Estimate {
         inputs: inputs.clone(),
-        lidar_frame,
+        lidar_frames,
         imu_frame,
-        extrinsic,
-        extrinsic_from_tf: from_tf.is_some(),
+        body_frame,
+        imu_mount,
+        imu_mount_from_tf,
         acc_in_ms2,
         point_times,
         clock_offset: crate::clock::offset(offsets),
@@ -471,10 +459,11 @@ pub fn estimate(recording: &Recording, tree: &TfTree, inputs: &Inputs, config: &
     })
 }
 
-
-/// One deskewed scan onto the spool `write` reads: its time, its point count, then x, y, z, intensity (f32) each.
-fn spool_scan(w: &mut impl Write, ts: f64, points: &[[f32; 4]]) -> std::io::Result<()> {
+/// One deskewed scan onto the spool `write` reads: its time, its lidar's index, its point count, then x, y, z,
+/// intensity (f32) each.
+fn spool_scan(w: &mut impl Write, ts: f64, lidar: u8, points: &[[f32; 4]]) -> std::io::Result<()> {
     w.write_all(&ts.to_le_bytes())?;
+    w.write_all(&[lidar])?;
     w.write_all(&(points.len() as u32).to_le_bytes())?;
     for p in points {
         for v in p {
@@ -484,38 +473,55 @@ fn spool_scan(w: &mut impl Write, ts: f64, points: &[[f32; 4]]) -> std::io::Resu
     Ok(())
 }
 
+/// The next scan on the spool: its time, lidar index and points (x, y, z, intensity), None at its end.
+fn read_spooled(reader: &mut impl Read) -> Result<Option<(f64, u8, Vec<[f32; 4]>)>> {
+    let mut head = [0u8; 13];
+    match reader.read_exact(&mut head) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let ts = f64::from_le_bytes(head[0..8].try_into().unwrap());
+    let n = u32::from_le_bytes(head[9..13].try_into().unwrap()) as usize;
+    let mut raw = vec![0u8; n * 16];
+    reader.read_exact(&mut raw)?;
+    let points = raw.chunks_exact(16).map(|p| std::array::from_fn(|i| f32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()))).collect();
+    Ok(Some((ts, head[8], points)))
+}
+
 /// What `write` put into the recording.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Written {
-    /// the edge written: parent (odom) → child (the root above the lidar)
+    /// the odometry's frames: parent (odom) → child (the body, the root above the lidars)
     pub parent: String,
     pub child: String,
+    /// the odometry went on the tf too (else the recording's own odometry already moves the lidars there)
+    pub on_tf: bool,
     pub poses: usize,
     pub clouds: usize,
 }
 
-/// The edge the odometry goes on: odom → the root of the lidar's static tree (dimslam_odom when that root is
-/// called odom), and root ← lidar.
-fn edge_for(tree: &TfTree, lidar_frame: &str) -> (String, String, Iso) {
-    let root = crate::frames::root_of(tree, lidar_frame).unwrap_or_else(|| lidar_frame.to_string());
-    let lidar_in_root = tree.lookup(&root, lidar_frame, 0.0, f64::INFINITY).unwrap_or_else(Iso::identity);
-    let parent = if root == ODOM_FRAME { "dimslam_odom".to_string() } else { ODOM_FRAME.to_string() };
-    (parent, root, lidar_in_root)
+/// The frame dimSLAM's odometry hangs from: odom, or dimslam_odom when tf has an odom already.
+fn odometry_parent(tree: &TfTree) -> String {
+    if tree.frames().iter().any(|f| f == ODOM_FRAME) { "dimslam_odom".to_string() } else { ODOM_FRAME.to_string() }
 }
 
-/// Writes `estimate` into the recording at `path` in place: the tf edge, the odometry, and (an .mcap, given the
-/// spool `estimate` filled) the deskewed scans.
+/// Writes `estimate` into the recording at `path` in place: the odometry, the tf edge above the body (only when
+/// nothing moves the lidars yet: a recording with its own odometry keeps its tf), and (an .mcap, given the spool
+/// `estimate` filled) dimSLAM's deskewed scans, each in its lidar's frame.
 pub fn write(path: &Path, tree: &TfTree, estimate: &Estimate, spool: Option<&Path>, generation: f64) -> Result<Written> {
-    let (parent, child, lidar_in_root) = edge_for(tree, &estimate.lidar_frame);
-    let root_in_lidar = lidar_in_root.inverse();
+    let parent = odometry_parent(tree);
+    let child = estimate.body_frame.clone();
     let offset = estimate.clock_offset;
-    let placed: Vec<(f64, Iso)> = estimate.poses.iter().map(|(t, imu)| (t + offset, imu * estimate.extrinsic * root_in_lidar)).collect();
-    let samples: Vec<dimos_recording::tf_edit::Sample> = placed.iter().map(|(t, pose)| {
+    let samples: Vec<dimos_recording::tf_edit::Sample> = estimate.poses.iter().map(|(t, pose)| {
         let (translation, rotation) = parts(pose);
-        (*t, translation, rotation)
+        (t + offset, translation, rotation)
     }).collect();
-    dimos_recording::tf_edit::replace_edge(path, &parent, &child, &samples, generation)?;
+    let on_tf = !moved_by_tf(tree, &estimate.lidar_frames[0]);
+    if on_tf {
+        dimos_recording::tf_edit::replace_edge(path, &parent, &child, &samples, generation)?;
+    }
     let odometry: Vec<(f64, Vec<u8>)> = samples
         .iter()
         .map(|(t, position, orientation)| (*t, lcm::encode_odometry(&Odometry { header: Header::at(*t, &parent), child_frame_id: child.clone(), pose: Pose { position: *position, orientation: *orientation } })))
@@ -535,31 +541,38 @@ pub fn write(path: &Path, tree: &TfTree, estimate: &Estimate, spool: Option<&Pat
             cloud_metadata.insert(DERIVED_FROM_KEY.to_string(), estimate.inputs.lidar.clone());
             let cloud_channel = spool.map(|_| appender.channel(CLOUD_TOPIC, 0, "lcm", &cloud_metadata));
             let mut reader = spool.map(|path| std::fs::File::open(path).map(BufReader::new)).transpose()?;
-            for (t, payload) in odometry {
-                if let (Some(reader), Some(channel)) = (reader.as_mut(), cloud_channel) {
-                    // the spool holds one scan per pose, in the same order
-                    let mut head = [0u8; 12];
-                    reader.read_exact(&mut head)?;
-                    let n = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
-                    let mut raw = vec![0u8; n * 16];
-                    reader.read_exact(&mut raw)?;
-                    let mut points = Vec::with_capacity(n);
-                    let mut intensity = Vec::with_capacity(n);
-                    for p in raw.chunks_exact(16) {
-                        let f = |i: usize| f32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap());
-                        points.push([f(0), f(1), f(2)]);
-                        intensity.push(f(3));
-                    }
-                    let cloud = lcm::encode_xyz_cloud(&Header::at(t, &estimate.lidar_frame), &points, Some(&intensity));
-                    appender.write_stream(channel, (t.max(0.0) * 1e9) as u64, cloud)?;
+            // the odometry and the scans in time order (dimSLAM deskews a scan once the filter has passed it)
+            let mut next_scan = match reader.as_mut() {
+                Some(reader) => read_spooled(reader)?,
+                None => None,
+            };
+            let mut odometry = odometry.into_iter().peekable();
+            loop {
+                let scan_first = match (&next_scan, odometry.peek()) {
+                    (None, None) => break,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (Some((ts, _, _)), Some((t, _))) => ts + offset <= *t,
+                };
+                if scan_first {
+                    let (ts, lidar, raw) = next_scan.take().expect("checked above");
+                    let t = ts + offset;
+                    let frame = estimate.lidar_frames.get(lidar as usize).unwrap_or(&estimate.lidar_frames[0]);
+                    let points: Vec<[f32; 3]> = raw.iter().map(|p| [p[0], p[1], p[2]]).collect();
+                    let intensity: Vec<f32> = raw.iter().map(|p| p[3]).collect();
+                    let cloud = lcm::encode_xyz_cloud(&Header::at(t, frame), &points, Some(&intensity));
+                    appender.write_stream(cloud_channel.expect("a spool has its channel"), (t.max(0.0) * 1e9) as u64, cloud)?;
                     clouds += 1;
+                    next_scan = read_spooled(reader.as_mut().expect("a scan came from it"))?;
+                } else {
+                    let (t, payload) = odometry.next().expect("checked above");
+                    appender.write_stream(odometry_channel, (t.max(0.0) * 1e9) as u64, payload)?;
                 }
-                appender.write_stream(odometry_channel, (t.max(0.0) * 1e9) as u64, payload)?;
             }
             appender.finish()?;
         }
     }
-    Ok(Written { parent, child, poses: samples.len(), clouds })
+    Ok(Written { parent, child, on_tf, poses: samples.len(), clouds })
 }
 
 #[cfg(test)]
@@ -604,20 +617,20 @@ mod tests {
         }
         tree.finish();
         assert!(!moved_by_tf(&tree, "livox_frame"));
-        // the odometry goes above the static tree's root
-        let (parent, child, lidar_in_root) = edge_for(&tree, "livox_frame");
-        assert_eq!((parent.as_str(), child.as_str()), ("odom", "base_link"));
-        assert!((lidar_in_root.translation.vector.x - 0.1).abs() < 1e-9);
-        assert_eq!(edge_for(&TfTree::default(), "lidar").1, "lidar", "no tf: the lidar's own frame");
+        // the body: the top of the static tree, the lidar itself with no tf
+        assert_eq!(static_root(&tree, "livox_frame"), "base_link");
+        assert_eq!(static_root(&TfTree::default(), "lidar"), "lidar");
         for t in 0..3 {
             tree.add(t as f64, "odom", "base_link", iso([t as f64, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
         }
         tree.finish();
         assert!(moved_by_tf(&tree, "livox_frame"));
+        assert_eq!(static_root(&tree, "livox_frame"), "base_link", "not the world the odometry moves it in");
     }
 
     /// what write leaves in an .mcap: the edge above the lidar's static tree, the odometry, the deskewed scans (named
-    /// a copy of the raw lidar), and the map build places the copy through the new edge
+    /// a copy of the raw lidar, each in its lidar's frame), and the map build places the copy through the new edge; a
+    /// recording whose own odometry moves the lidar keeps its tf
     #[test]
     fn the_estimate_goes_into_the_recording_and_places_the_scans() {
         let dir = tempfile::tempdir().unwrap();
@@ -631,21 +644,21 @@ mod tests {
         let recording = Recording::open(&path).unwrap();
         let tree = crate::frames::tf_tree(&recording).unwrap();
         drop(recording);
-        // walking along x at 1 m/s, the IMU 10 cm in front of the lidar
-        let extrinsic = iso([-0.1, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+        // base_link walking along x at 1 m/s
         let poses: Vec<(f64, Iso)> = (0..5).map(|i| (1.1 + i as f64 * 0.1, iso([0.1 * i as f64, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]))).collect();
         let spool = dir.path().join("spool");
         let mut w = BufWriter::new(std::fs::File::create(&spool).unwrap());
         for (t, _) in &poses {
-            spool_scan(&mut w, *t, &[[2.0, 0.0, 0.0, 7.0]]).unwrap();
+            spool_scan(&mut w, *t, 0, &[[2.0, 0.0, 0.0, 7.0]]).unwrap();
         }
         drop(w);
         let estimate = Estimate {
             inputs: Inputs { lidar: "/livox/lidar".into(), imu: "/livox/imu".into() },
-            lidar_frame: "livox_frame".into(),
-            imu_frame: "livox_imu_frame".into(),
-            extrinsic,
-            extrinsic_from_tf: false,
+            lidar_frames: vec!["livox_frame".into()],
+            imu_frame: "livox_frame".into(),
+            body_frame: "base_link".into(),
+            imu_mount: Iso::identity(),
+            imu_mount_from_tf: false,
             acc_in_ms2: true,
             point_times: true,
             clock_offset: 0.0,
@@ -655,7 +668,7 @@ mod tests {
             max_speed: 1.0,
         };
         let written = write(&path, &tree, &estimate, Some(&spool), 1.0).unwrap();
-        assert_eq!((written.parent.as_str(), written.child.as_str(), written.poses, written.clouds), ("odom", "base_link", 5, 5));
+        assert_eq!((written.parent.as_str(), written.child.as_str(), written.on_tf, written.poses, written.clouds), ("odom", "base_link", true, 5, 5));
 
         let recording = Recording::open(&path).unwrap();
         let streams = recording.streams().unwrap();
@@ -663,15 +676,18 @@ mod tests {
         assert_eq!((copy.count, copy.derived_from.as_deref()), (5, Some("/livox/lidar")));
         assert_eq!(streams.iter().find(|s| s.name == ODOMETRY_TOPIC).unwrap().kind, Kind::Odometry);
         assert_eq!(inputs(&streams, |s| s.count > 0), None, "it has odometry now");
+        assert!(deskew_inputs(&streams, |s| s.count > 0).is_some(), "it can still be deskewed");
         let tree = crate::frames::tf_tree(&recording).unwrap();
         assert!(moved_by_tf(&tree, "livox_frame"));
-        // base_link = imu * (imu ← lidar) * (lidar ← base_link): the lidar 0.5 m above base_link, the IMU 0.1 m behind
-        // the lidar, so at the third pose (x 0.2) base_link is at x 0.2 - 0.1, z -0.5
         let base = tree.lookup("odom", "base_link", 1.3, 0.01).unwrap();
         let (t, _) = parts(&base);
-        assert!((t[0] - 0.1).abs() < 1e-6 && t[1].abs() < 1e-6 && (t[2] + 0.5).abs() < 1e-6, "{t:?}");
+        assert!((t[0] - 0.2).abs() < 1e-6 && t[1].abs() < 1e-6 && t[2].abs() < 1e-6, "{t:?}");
         let analysis = crate::frames::analyze(&recording, &tree).unwrap();
         assert_eq!(analysis.default_cloud.as_deref(), Some(CLOUD_TOPIC), "the deskewed copy before the raw scans");
+        drop(recording);
+        // a second run: tf already moves the lidar, so only the streams are replaced
+        let again = write(&path, &tree, &estimate, Some(&spool), 2.0).unwrap();
+        assert_eq!((again.parent.as_str(), again.on_tf), ("dimslam_odom", false));
     }
 
     fn cloud(fields: &[(&str, u32, u8)], step: u32, points: &[Vec<u8>]) -> PointCloud2 {
@@ -703,26 +719,5 @@ mod tests {
         assert!((lidar_scan(&relative, "lidar").unwrap().offsets_ns[0] as i64 - 10_000_000).abs() < 1000);
         let bare = lidar_scan(&cloud(&[("x", 0, 7), ("y", 4, 7), ("z", 8, 7)], 12, &[xyz(1.0)]), "lidar").unwrap();
         assert!(bare.offsets_ns.is_empty() && bare.tags.is_empty() && bare.intensities.is_empty());
-    }
-
-    /// a wall 2 m ahead seen while the rig walks toward it at 1 m/s (the IMU 10 cm behind the lidar): a point taken
-    /// halfway through the scan is 5 cm further from where the lidar is at the scan's end, along the poses or the twist
-    #[test]
-    fn a_scans_points_move_to_its_end() {
-        let extrinsic = iso([0.1, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
-        let scan = Pending { begin: 0, end: 100_000_000, points: vec![([2.0, 0.0, 0.0, 5.0], 50_000_000), ([2.0, 0.0, 0.0, 5.0], 100_000_000)] };
-        let end = iso([1.1, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
-        let start = iso([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
-        let still = (Vector3::zeros(), Vector3::zeros());
-        for (previous, twist) in [(Some((&start, 0.1)), still), (None, (Vector3::new(1.0, 0.0, 0.0), Vector3::zeros()))] {
-            let moved = deskew(&scan, &end, previous, twist, &extrinsic);
-            assert!((moved[0][0] - 1.95).abs() < 1e-5 && moved[0][1].abs() < 1e-6 && moved[0][3] == 5.0, "{moved:?}");
-            assert!((moved[1][0] - 2.0).abs() < 1e-6, "the scan's last point is already at its end");
-        }
-        // turning: 90°/s about z, the IMU at the lidar: a point 50 ms back turns 4.5° back
-        let turned = iso([0.0; 3], [0.0, 0.0, (0.05f64 * std::f64::consts::FRAC_PI_2).sin(), (0.05f64 * std::f64::consts::FRAC_PI_2).cos()]);
-        let moved = deskew(&scan, &turned, Some((&Iso::identity(), 0.1)), still, &Iso::identity());
-        let angle = (moved[0][1] as f64).atan2(moved[0][0] as f64).to_degrees();
-        assert!((angle + 4.5).abs() < 1e-3, "{angle}");
     }
 }

@@ -18,12 +18,14 @@ everything else is optional and in any order.
   streams, its tf and the map's `pipeline` stream).
   0. **Estimate odometry (dimSLAM)**, offered for a lidar and an IMU with no odometry whose lidar nothing in tf moves
      (a raw [lite_record](https://github.com/jeff-hykin/lite_record) recording):
-     [dimSLAM](https://github.com/dimensionalOS/dimSLAM)'s filter (`dim_slam::DimSlamCore`) over the lidar and the IMU, in the app. The IMU under the lidar's
-     topic prefix, else the only one; its accelerations in m/s² or g (told apart by their norm); the lidar → IMU
-     extrinsic from tf when tf connects them (else a Mid-360's). Written in place: `odom → <the root of the lidar's
-     static tree>` on the tf, `/dimslam_odometry`, and in an `.mcap` the scans motion-compensated on `/dimslam_lidar`
-     (each point moved to the scan's end along the poses between scans, by its own time; a lidar with no point times
-     is written as it is), whose `derived_from` metadata names the raw lidar so the later steps use it instead.
+     [dimSLAM](https://github.com/dimensionalOS/dimSLAM)'s filter (`dim_slam::DimSlamCore`, the dimos stack's rev) over
+     every lidar on the stream (the M20's front + rear) and one IMU, in the app. The IMU under the lidar's topic prefix,
+     else the only one (several on one stream: the one whose gyro reads nearest zero); its accelerations in m/s² or g
+     (told apart by their norm); every sensor placed by tf by its frame, as the stack does. Written in place:
+     `/dimslam_odometry` (the body, the root of the lidars' static tree), `odom → <that root>` on the tf when nothing
+     moved the lidar yet, and in an `.mcap` dimSLAM's own deskewed scans on `/dimslam_lidar` (each in its lidar's frame
+     at the scan's end; a lidar with no point times is written as it is), whose `derived_from` metadata names the raw
+     lidar so the later steps use it instead.
   1. **Fiducial markers (AprilTag / ArUco)**: every image through a marker detector (tag36h11, 10 cm by default;
      kornia-apriltag, or for an OpenCV ArUco dictionary, `DICT_4X4_50` .. `DICT_7X7_1000`, `DICT_ARUCO_ORIGINAL`,
      `DICT_ARUCO_MIP_36h12`, cv2.aruco's decoding on kornia's quads; then a planar
@@ -49,6 +51,10 @@ everything else is optional and in any order.
      relocalize on this map and keep solving it: GSC's own keyframes at their corrected poses, their pose graph, GSC's
      Scan Context per keyframe and the AprilTags as landmarks, written into the recording (`.db` or `.mcap`) under the
      map's name; GSC's `premap_file` is that recording, its `premap_name` the map's name (see [schema](docs/schema.md)).
+     Its scans are dimSLAM's deskewed ones with dimSLAM's poses: the dimos stack's `deskewed_cloud`, else the Map
+     Editor's `/dimslam_lidar` + `/dimslam_odometry`, run first (whatever odometry the recording has) when the raw
+     scans' points carry their own times and an IMU is there; else the scans as recorded. Each scan is posed by the
+     odometry interpolated to its header stamp; Generate shows which scans it used.
 - **Already has a map** (a `global_map` PointCloud2: dimos's `global_map` stream, `/global_map` or `<ns>/global_map`):
   Generate offers it first (the highlighted button): **Use /global_map** makes its last message the map (the aggregated
   scan; a voxel map keeps its points and its spacing is the voxel size, a denser cloud is thinned to 5 cm). Nothing is
