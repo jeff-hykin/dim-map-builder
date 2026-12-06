@@ -89,7 +89,7 @@
                         installPhase = "cp -R dist $out";
                     };
 
-                    # the git dependencies (one hash per repo + rev): the dimos ray tracer, the dimos-module it builds on, lcm-msgs, and dimSLAM
+                    # the git dependencies (one hash per repo + rev): the dimos ray tracer, the dimos-module it builds on, lcm-msgs, dimSLAM, and GSC (dimos-gsc-pgo + dimos-scan-context)
                     # vendored by nixpkgs (crane's own fetcher would pull dimos's LFS data), then handed to crane as a vendor dir
                     vendorDir = pkgs.rustPlatform.importCargoLock {
                         lockFile = ./Cargo.lock;
@@ -98,6 +98,7 @@
                             "dimos-module-0.1.0" = "sha256-6ikqdS3sroOJGI4WGuSyFx2yZjtJ+4Qgt+IGlkFl+qA=";
                             "dim_slam-0.1.0" = "sha256-YKQnF4/QE3j7Gp+aGoA3yx8zH2n8UbsHQ4P8bi3GV68=";
                             "lcm-msgs-0.1.0" = "sha256-GGkx4Mn6NYP6KZecmoRLKGWIih/+y8OgNn12DeXX6n8=";
+                            "dimos-gsc-pgo-0.1.0" = "sha256-ievaXhdqLdTHDc83wzduv8JlMXkuh+aOJ/VP4VBhfGw=";
                         };
                     };
                     cargoVendorDir = pkgs.runCommand "dim-map-builder-vendor" { } ''
