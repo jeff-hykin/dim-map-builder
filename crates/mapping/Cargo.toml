@@ -32,8 +32,8 @@ dim_slam = { git = "https://github.com/dimensionalOS/dimSLAM", rev = "374cffc88d
 validator = "0.21"
 # GSC's Scan Context descriptor (the premap step's scan_context) and GSC itself (its keyframing, so the premap's keyframes
 # are exactly the ones GSC makes), from dimos at a pinned commit (GSC 0.0.10): a newer GSC can change this API, so bump on purpose.
-dimos-scan-context = { git = "https://github.com/dimensionalOS/dimos", rev = "b1a2f21a555a5af511fe7dcb0c41f870814ad1b9", default-features = false }
-dimos-gsc-pgo = { git = "https://github.com/dimensionalOS/dimos", rev = "b1a2f21a555a5af511fe7dcb0c41f870814ad1b9", default-features = false }
+dimos-scan-context = { git = "https://github.com/dimensionalOS/dimos", rev = "c051ca02dfb8462304bc508c3b96247fd0c315ee", default-features = false }
+dimos-gsc-pgo = { git = "https://github.com/dimensionalOS/dimos", rev = "c051ca02dfb8462304bc508c3b96247fd0c315ee", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
