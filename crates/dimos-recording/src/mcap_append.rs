@@ -1,14 +1,14 @@
-//! Vendored from lite_record (github.com/jeff-hykin/lite_record, src/mcap_append.rs, same author), so a save
-//! appends to the recording in place instead of rewriting it.
+//! Vendored from lite_record (github.com/jeff-hykin/lite_record, src/mcap_append.rs, same author), changed to write a
+//! copy and swap it in (below) rather than edit the recording in place.
 //!
-//! Appending messages to a finished mcap without rewriting it.
+//! Appending messages to a finished mcap.
 //!
 //! An mcap ends with a summary section (schemas, channels, chunk index,
 //! statistics) and a footer that points at it. Nothing in the data section
 //! refers to file offsets after itself, so a recording can grow by cutting the
 //! summary off, writing new chunks where it was, and putting a summary back
-//! that covers the old chunks and the new ones. A 63 GB recording gains an
-//! odometry topic for the cost of writing the odometry, not the cost of a copy.
+//! that covers the old chunks and the new ones. Done to a clone (APFS, btrfs/xfs reflinks), a 63 GB recording gains an
+//! odometry topic for the cost of writing the odometry; elsewhere a save costs one copy of the recording.
 //!
 //! The chunks added here land at the end of the file, so their messages are
 //! not in log-time order relative to the rest. Indexed readers (Foxglove, the
@@ -18,9 +18,13 @@
 //!
 //! A newer copy of a stream replaces the old one (`Appender::open_replacing`): each old chunk, with its message
 //! indexes, becomes one filler record of a private opcode, which every mcap reader skips (opcodes 0x80-0xFF are left
-//! to applications), and leaves the index, so a topic keeps one channel and readers see one copy of it. That is the
-//! one write here into bytes already in the file: a 9-byte record header per retired chunk (its bytes stay, unread).
-//! Retired chunks at the end of the data section are cut off instead.
+//! to applications), and leaves the index, so a topic keeps one channel and readers see one copy of it. A retired
+//! chunk that also holds channels that stay has those messages written again with the new ones. Retired chunks at
+//! the end of the data section are cut off instead.
+//!
+//! None of that touches the recording itself: it all happens to a copy beside it (a clone where the filesystem has
+//! them), which replaces the recording by an atomic rename only once it is finished and reads back. A failed or
+//! cancelled write leaves the recording exactly as it was.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -94,9 +98,14 @@ struct Pending {
     data: Vec<u8>,
 }
 
-/// A finished recording, open for adding messages to.
+/// A finished recording, open for adding messages to. The additions go into a copy beside it, which replaces the
+/// recording only once it is complete and reads back (`finish`): the recording itself is never written in part.
 pub struct Appender {
+    /// the copy being written
     path: PathBuf,
+    /// the recording it replaces on `finish`
+    target: PathBuf,
+    finished: bool,
     file: BufWriter<File>,
     schemas: BTreeMap<u16, Schema>,
     channels: BTreeMap<u16, Channel>,
@@ -122,10 +131,8 @@ pub struct Appender {
 }
 
 impl Appender {
-    /// Opens `path`, reads its summary, and truncates it back to the end of its
-    /// data section. From this point until [`Appender::finish`] the file has no
-    /// summary; a crash in between leaves a recording that `mcap_recover` can
-    /// re-index but that indexed readers refuse.
+    /// Opens the recording at `path` for adding to: a copy of it, cut back to the end of its data section, that
+    /// replaces it on [`Appender::finish`].
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_replacing(path, &BTreeSet::new())
     }
@@ -133,7 +140,14 @@ impl Appender {
     /// `open`, with the channels `retire` removed first: every chunk holding one of them is retired (see the module
     /// doc) and the channels leave the summary, so for every reader, indexed or linear, they are gone. A chunk that
     /// also holds a channel not in `retire` is refused before anything is changed.
-    pub fn open_replacing(path: &Path, retire: &BTreeSet<u16>) -> Result<Self> {
+    pub fn open_replacing(target: &Path, retire: &BTreeSet<u16>) -> Result<Self> {
+        // a copy beside the recording (same volume, so the rename on `finish` is atomic; a clone on APFS / reflink
+        // filesystems, else a full copy), written and then swapped in whole
+        let name = target.file_name().and_then(|n| n.to_str()).context("a recording path with a file name")?;
+        let copy = target.with_file_name(format!(".{name}.writing"));
+        std::fs::copy(target, &copy).with_context(|| format!("could not copy {} to write a new version of it", target.display()))?;
+        let mut cleanup = RemoveOnDrop(Some(copy.clone()));
+        let path = copy.as_path();
         let existing = File::open(path).with_context(|| format!("could not open {}", path.display()))?;
         let mapped = unsafe { memmap2::Mmap::map(&existing)? };
         let (data_end_offset, summary) = locate_summary(&mapped)
@@ -171,10 +185,23 @@ impl Appender {
                 }
             }
         }
-        let (retired, chunk_indexes): (Vec<records::ChunkIndex>, Vec<records::ChunkIndex>) =
-            summary.chunk_indexes.into_iter().partition(|chunk| chunk.message_index_offsets.keys().any(|id| retire.contains(id)));
-        if let Some(mixed) = retired.iter().find(|chunk| chunk.message_index_offsets.keys().any(|id| !retire.contains(id))) {
-            bail!("the chunk at {} holds channels that are being replaced and others that aren't", mixed.chunk_start_offset);
+        // a chunk an older version wrote with messages outside its stated span (strict readers refuse the file) is
+        // rewritten too: found from its message indexes alone, so nothing is decompressed to look
+        let torn = torn_chunks(&mapped, &summary);
+        let (retired, chunk_indexes): (Vec<records::ChunkIndex>, Vec<records::ChunkIndex>) = summary
+            .chunk_indexes
+            .iter()
+            .cloned()
+            .partition(|chunk| torn.contains(&chunk.chunk_start_offset) || chunk.message_index_offsets.keys().any(|id| retire.contains(id)));
+        // a retired chunk that also holds channels that stay: those messages are written again, with the new ones
+        let mut kept: Vec<Pending> = Vec::new();
+        for chunk in retired.iter().filter(|chunk| chunk.message_index_offsets.keys().any(|id| !retire.contains(id))) {
+            for message in summary.stream_chunk(&mapped, chunk)? {
+                let message = message?;
+                if !retire.contains(&message.channel.id) {
+                    kept.push(Pending { channel_id: message.channel.id, sequence: message.sequence, log_time: message.log_time, publish_time: message.publish_time, data: message.data.into_owned() });
+                }
+            }
         }
         let at = |offset: u64| mapped.get(offset as usize).copied();
         for chunk in &retired {
@@ -185,10 +212,17 @@ impl Appender {
         }
         let next_channel_id = channels.keys().next_back().map_or(1, |last| last + 1);
         channels.retain(|id, _| !retire.contains(id));
-        let mut statistics = summary.stats;
+        let mut statistics = summary.stats.clone();
         if let (Some(stats), false) = (statistics.as_mut(), retired.is_empty()) {
             for id in retire {
                 stats.message_count -= stats.channel_message_counts.remove(id).unwrap_or(0).min(stats.message_count);
+            }
+            // the kept messages are counted again as they're written
+            for message in &kept {
+                if let Some(count) = stats.channel_message_counts.get_mut(&message.channel_id) {
+                    *count = count.saturating_sub(1);
+                }
+                stats.message_count = stats.message_count.saturating_sub(1);
             }
             stats.message_start_time = chunk_indexes.iter().map(|chunk| chunk.message_start_time).min().unwrap_or(0);
             stats.message_end_time = chunk_indexes.iter().map(|chunk| chunk.message_end_time).max().unwrap_or(0);
@@ -227,8 +261,11 @@ impl Appender {
         let mut file = BufWriter::with_capacity(1 << 20, file);
         file.seek(SeekFrom::Start(data_end))?;
 
+        cleanup.0 = None;
         Ok(Appender {
-            path: path.to_path_buf(),
+            path: copy,
+            target: target.to_path_buf(),
+            finished: false,
             file,
             schemas,
             channels,
@@ -238,7 +275,7 @@ impl Appender {
             statistics,
             sequences,
             next_channel_id,
-            pending: Vec::new(),
+            pending: kept,
             streaming: false,
             held_next: 0,
             chunk: Vec::new(),
@@ -249,7 +286,7 @@ impl Appender {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.target
     }
 
     pub fn channels(&self) -> &BTreeMap<u16, Channel> {
@@ -428,10 +465,13 @@ impl Appender {
 
     /// Writes `messages`, already in log-time order, as one chunk plus its
     /// message indexes.
-    fn flush_chunk(&mut self, messages: Vec<Pending>) -> Result<()> {
+    fn flush_chunk(&mut self, mut messages: Vec<Pending>) -> Result<()> {
         if messages.is_empty() {
             return Ok(());
         }
+        // a chunk's start and end are its earliest and latest message: a stream that came out of order (two lidars'
+        // scans a few microseconds apart) mustn't leave a message stamped before its chunk's start
+        messages.sort_by_key(|message| message.log_time);
 
         // Every channel the chunk uses is declared inside it, ahead of its
         // first message, whether or not an earlier chunk declared it: a linear
@@ -603,12 +643,64 @@ impl Appender {
 
         let appended_from = self.chunk_indexes.len() - self.appended_chunks;
         verify_appended(&self.path, &self.chunk_indexes[appended_from..])?;
+        std::fs::rename(&self.path, &self.target).with_context(|| format!("could not put the new version of {} in place", self.target.display()))?;
+        self.finished = true;
         Ok(self.appended)
     }
 }
 
+impl Drop for Appender {
+    /// An Appender dropped before `finish` (an error, a cancel) leaves the recording as it was: its copy goes.
+    fn drop(&mut self) {
+        if !self.finished {
+            std::fs::remove_file(&self.path).ok();
+        }
+    }
+}
+
+/// The chunks (by start offset) whose messages fall outside their stated span, read from their message indexes.
+fn torn_chunks(mapped: &[u8], summary: &mcap::Summary) -> BTreeSet<u64> {
+    summary
+        .chunk_indexes
+        .iter()
+        .filter(|chunk| {
+            summary.read_message_indexes(mapped, chunk).is_ok_and(|indexes| {
+                indexes.values().flatten().any(|entry| entry.log_time < chunk.message_start_time || entry.log_time > chunk.message_end_time)
+            })
+        })
+        .map(|chunk| chunk.chunk_start_offset)
+        .collect()
+}
+
+/// Rewrites the chunks of the recording at `path` that hold messages outside their stated span (what an older
+/// version's appends could leave, and strict readers refuse), as any write here does on the way. Returns how many
+/// there were; none leaves the file untouched.
+pub fn repair(path: &Path) -> Result<usize> {
+    let torn = {
+        let file = File::open(path).with_context(|| format!("could not open {}", path.display()))?;
+        let mapped = unsafe { memmap2::Mmap::map(&file)? };
+        let (_, summary) = locate_summary(&mapped).with_context(|| format!("{} is not a finished, indexed mcap", path.display()))?;
+        torn_chunks(&mapped, &summary).len()
+    };
+    if torn > 0 {
+        Appender::open(path)?.finish()?;
+    }
+    Ok(torn)
+}
+
+/// Removes a path when dropped, unless taken.
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            std::fs::remove_file(path).ok();
+        }
+    }
+}
+
 /// Reads each of `chunks` back through the real reader, so an appended chunk
-/// that would not parse is caught before the file is handed back.
+/// that would not parse, or holds a message outside its span, is caught before the file is handed back.
 fn verify_appended(path: &Path, chunks: &[records::ChunkIndex]) -> Result<()> {
     let file = File::open(path)?;
     let mapped = unsafe { memmap2::Mmap::map(&file)? };
@@ -616,7 +708,11 @@ fn verify_appended(path: &Path, chunks: &[records::ChunkIndex]) -> Result<()> {
     for chunk in chunks {
         let mut count = 0u64;
         for message in summary.stream_chunk(&mapped, chunk)? {
-            message.with_context(|| format!("the appended chunk at {} does not read back", chunk.chunk_start_offset))?;
+            let message = message.with_context(|| format!("the appended chunk at {} does not read back", chunk.chunk_start_offset))?;
+            // within the chunk's stated span, as strict readers (@mcap/core among them) check
+            if message.log_time < chunk.message_start_time || message.log_time > chunk.message_end_time {
+                bail!("the appended chunk at {} holds a message at {} outside its span {}..{}", chunk.chunk_start_offset, message.log_time, chunk.message_start_time, chunk.message_end_time);
+            }
             count += 1;
         }
         if count == 0 {
@@ -1008,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn replacing_a_channel_that_shares_a_chunk_with_another_is_refused_untouched() {
+    fn replacing_a_channel_that_shares_a_chunk_with_another_keeps_the_other() {
         let path = finished_recording("mixed");
         let mut appender = Appender::open(&path).unwrap();
         let a = appender.channel("/a", 0, "lcm", &BTreeMap::new());
@@ -1016,13 +1112,73 @@ mod tests {
         appender.write(a, 1, b"a".to_vec()).unwrap();
         appender.write(b, 2, b"b".to_vec()).unwrap();
         appender.finish().unwrap();
-        let before = std::fs::read(&path).unwrap();
-        assert!(Appender::open_replacing(&path, &BTreeSet::from([a])).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        // both together: the chunk goes, and so does every trace of the channels
-        Appender::open_replacing(&path, &BTreeSet::from([a, b])).unwrap().finish().unwrap();
+        // /a and /b share a chunk: replacing /a writes /b's message again
+        let mut appender = Appender::open_replacing(&path, &BTreeSet::from([a])).unwrap();
+        let a2 = appender.channel("/a", 0, "lcm", &BTreeMap::new());
+        appender.write(a2, 3, b"a2".to_vec()).unwrap();
+        appender.finish().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+        let mut read: Vec<(String, u64, Vec<u8>)> = Vec::new();
+        for chunk in &summary.chunk_indexes {
+            for message in summary.stream_chunk(&bytes, chunk).unwrap() {
+                let message = message.unwrap();
+                read.push((message.channel.topic.clone(), message.log_time, message.data.to_vec()));
+            }
+        }
+        read.sort_by_key(|m| m.1);
+        let ours: Vec<(&str, u64, &[u8])> = read.iter().filter(|m| m.0 != "/seed").map(|m| (m.0.as_str(), m.1, m.2.as_slice())).collect();
+        assert_eq!(ours, vec![("/b", 2, &b"b"[..]), ("/a", 3, &b"a2"[..])]);
+        assert_eq!(summary.stats.unwrap().channel_message_counts[&b], 1, "/b counted once");
+        // both together: every trace of the channels goes
+        let ids: BTreeSet<u16> = summary.channels.values().filter(|c| c.topic != "/seed").map(|c| c.id).collect();
+        Appender::open_replacing(&path, &ids).unwrap().finish().unwrap();
         let topics: Vec<String> = appended_in_order(&path).into_iter().map(|(topic, _)| topic).collect();
         assert_eq!(topics, ["/seed"]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The recording is never written in part: until `finish`, changes go to a copy beside it, and a write dropped
+    /// half way (an error, a cancel) leaves the recording byte for byte as it was and no copy behind.
+    #[test]
+    fn an_unfinished_write_leaves_the_recording_as_it_was() {
+        let path = scratch("atomic");
+        write_recording(&path, 40);
+        let before = std::fs::read(&path).unwrap();
+        let mut appender = Appender::open_replacing(&path, &BTreeSet::from([1])).unwrap();
+        let odometry = appender.channel("/odom", 0, "lcm", &BTreeMap::new());
+        for t in 0..2000u64 {
+            appender.write_stream(odometry, 1_000 + t, vec![7; 4096]).unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "untouched while writing");
+        let copy = path.with_file_name(format!(".{}.writing", path.file_name().unwrap().to_str().unwrap()));
+        assert!(copy.exists());
+        drop(appender);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "untouched after a dropped write");
+        assert!(!copy.exists(), "the copy is cleaned up");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A stream whose stamps come slightly out of order (two lidars' scans microseconds apart) still makes chunks
+    /// whose stated start and end hold every message in them.
+    #[test]
+    fn an_out_of_order_stream_still_makes_chunks_that_hold_their_messages() {
+        let path = scratch("unordered");
+        write_recording(&path, 4);
+        let mut appender = Appender::open(&path).unwrap();
+        let scans = appender.channel("/scans", 0, "lcm", &BTreeMap::new());
+        for t in [5_000u64, 4_990, 5_100, 5_095, 5_200] {
+            appender.write_stream(scans, t, vec![1; 16]).unwrap();
+        }
+        appender.finish().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+        for chunk in &summary.chunk_indexes {
+            for message in summary.stream_chunk(&bytes, chunk).unwrap() {
+                let message = message.unwrap();
+                assert!((chunk.message_start_time..=chunk.message_end_time).contains(&message.log_time), "{} outside {}..{}", message.log_time, chunk.message_start_time, chunk.message_end_time);
+            }
+        }
+        std::fs::remove_file(&path).ok();
     }
 }

@@ -167,6 +167,37 @@ fn odometry_first<'a>(data_dir: &Path, path: &Path, map: &str, estimate_odometry
     Ok(share.part(0.4, 1.0, &[]))
 }
 
+/// A copy of a recording beside it, for a tool that writes into it in place: `replace` swaps it in (an atomic rename on
+/// the same volume); dropped unreplaced, it's deleted and the recording is as it was.
+struct WritingCopy {
+    path: PathBuf,
+    target: PathBuf,
+    replaced: bool,
+}
+
+impl WritingCopy {
+    fn of(target: &Path) -> Result<WritingCopy> {
+        let name = target.file_name().and_then(|n| n.to_str()).context("a recording path with a file name")?;
+        let path = target.with_file_name(format!(".{name}.writing"));
+        std::fs::copy(target, &path).with_context(|| format!("could not copy {} for icp_stitch to write into", target.display()))?;
+        Ok(WritingCopy { path, target: target.to_path_buf(), replaced: false })
+    }
+
+    fn replace(mut self) -> Result<()> {
+        std::fs::rename(&self.path, &self.target).with_context(|| format!("could not put icp_stitch's version of {} in place", self.target.display()))?;
+        self.replaced = true;
+        Ok(())
+    }
+}
+
+impl Drop for WritingCopy {
+    fn drop(&mut self) {
+        if !self.replaced {
+            std::fs::remove_file(&self.path).ok();
+        }
+    }
+}
+
 /// Whether the recording has the raw tags a tf correction with tags needs.
 fn has_raw_tags(recording: &Recording) -> Result<bool> {
     Ok(recording.streams()?.iter().any(|s| s.name == tags::RAW_STREAM && s.count > 0))
@@ -218,9 +249,13 @@ pub fn run_tf(data_dir: &Path, path: &Path, map: &str, options: &CorrectOptions,
                         None => None,
                     };
                     let suffix = correct::stitch_suffix(&recording, &odometry)?;
-                    let args = correct::stitch_args_in_place(&plan, options, path, &odometry, &suffix, tags.as_ref());
                     drop(recording);
+                    // icp_stitch writes into an .mcap in place: it gets a copy, which replaces the recording only once
+                    // it has finished, so a failed or cancelled run leaves the recording as it was
+                    let copy = WritingCopy::of(path)?;
+                    let args = correct::stitch_args_in_place(&plan, options, &copy.path, &odometry, &suffix, tags.as_ref());
                     let output = crate::icp_stitch::run(&binary, &args, &log, &|p| share.send(p), cancel)?;
+                    copy.replace()?;
                     recording = Recording::open(path)?;
                     let keyframes = correct::read_stitch_output_in_place(&recording, &tree, &plan, &odometry, &suffix)?;
                     let mut report = correct::SolveReport::default();
