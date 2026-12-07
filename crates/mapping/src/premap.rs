@@ -169,6 +169,9 @@ pub struct Premap {
     pub landmarks: Vec<LocationConstraint>,
 }
 
+/// Scans read to tell their header clock from their log clock (as the tf step does)
+const CLOCK_SAMPLES: usize = 200;
+
 /// The dimos stack's deskewed scans (dimSLAM's `deskewed_cloud`, each in its lidar's frame at the scan's end).
 pub const STACK_DESKEWED: &str = "deskewed_cloud";
 
@@ -282,19 +285,42 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         options.odometry_stream.clone()
     };
     let mut trajectory: Vec<(f64, Iso)> = Vec::new();
+    let mut odometry_clock: Vec<(f64, f64)> = Vec::new();
     let (mut child, mut odometry_frame) = (String::new(), String::new());
-    // on the header stamps (the clock tf places by), the log time only for an unstamped message
+    // on the header stamps (the clock tf places by), the log time only for an unstamped message; headers on another
+    // clock than the log's (Point-LIO's seconds since boot) are moved onto it (clock::onto_log_clock)
     recording.for_each(&odometry_stream, |ts, message, _| {
         if let Message::Odometry(odometry) = message {
             child = odometry.child_frame_id.trim_start_matches('/').to_string();
             odometry_frame = odometry.header.frame_id.trim_start_matches('/').to_string();
             let stamp = odometry.header.ts();
+            odometry_clock.push((ts, stamp));
             trajectory.push((if stamp > 0.0 { stamp } else { ts }, iso(odometry.pose.position, odometry.pose.orientation)));
         }
         Ok(true)
     })?;
     if trajectory.is_empty() {
         bail!("{odometry_stream} has no Odometry");
+    }
+    let odometry_shift = crate::clock::onto_log_clock(&odometry_stream, &odometry_clock)?;
+    if odometry_shift != 0.0 {
+        for ((_, stamp), (t, _)) in odometry_clock.iter().zip(trajectory.iter_mut()) {
+            if *stamp > 0.0 {
+                *t += odometry_shift;
+            }
+        }
+        eprintln!("map builder: {odometry_stream}'s header stamps are {odometry_shift:+.3} s off its log clock: moved onto it");
+    }
+    let mut cloud_clock: Vec<(f64, f64)> = Vec::new();
+    recording.for_each(&cloud_stream, |ts, message, _| {
+        if let Message::Cloud(cloud) = message {
+            cloud_clock.push((ts, cloud.ts));
+        }
+        Ok(cloud_clock.len() < CLOCK_SAMPLES)
+    })?;
+    let cloud_shift = crate::clock::onto_log_clock(&cloud_stream, &cloud_clock)?;
+    if cloud_shift != 0.0 {
+        eprintln!("map builder: {cloud_stream}'s header stamps are {cloud_shift:+.3} s off its log clock: moved onto it");
     }
     trajectory.sort_by(|a, b| a.0.total_cmp(&b.0));
     // GSC's body frame, as pgo-eval poses it: the odometry's child pose times the static mount child -> body, and each
@@ -328,7 +354,7 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         let Message::Cloud(cloud) = message else { return Ok(true) };
         // the odometry interpolated to the scan's stamp (its time is the keyframe's): a deskewed scan's stamp is its
         // end, where its points are; a raw one's is its sweep's (stamped) time
-        let odometry_ts = if cloud.ts > 0.0 { cloud.ts } else { ts };
+        let odometry_ts = if cloud.ts > 0.0 { cloud.ts + cloud_shift } else { ts };
         let Some(local) = interpolated(&trajectory, odometry_ts) else {
             outside += 1;
             return Ok(true);
@@ -357,6 +383,10 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         }
         Ok(true)
     })?;
+    if scans > 0 && outside == scans {
+        let (first, last) = (trajectory[0].0, trajectory[trajectory.len() - 1].0);
+        bail!("none of {cloud_stream}'s {scans} scans falls inside {odometry_stream}'s time span ({first:.1} .. {last:.1} s): their clocks don't match, and no constant shift onto the log clock lines them up");
+    }
 
     // the solved pose of each, from the corrected tf
     let mut placed = Vec::new();
@@ -367,7 +397,8 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
     }
     let unplaced = made.len() - placed.len();
     if placed.is_empty() {
-        bail!("{cloud_stream} made {} keyframes and the tf places none of {frame} in {world_frame}", made.len());
+        let span = |t: &[(f64, Iso, Vec<[f32; 3]>)]| t.first().zip(t.last()).map_or(String::new(), |(a, b)| format!(" (keyframes {:.1} .. {:.1} s)", a.0, b.0));
+        bail!("{cloud_stream} made {} keyframes{} and the tf places none of {frame} in {world_frame} at their times: is the corrected tf on the same clock?", made.len(), span(&made));
     }
 
     // GSC's descriptor: the ring range set once from the first keyframe's cloud when not given (ScanContextIndex::add_keyframe)

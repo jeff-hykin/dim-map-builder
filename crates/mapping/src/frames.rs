@@ -13,12 +13,21 @@ use dimos_recording::{Kind, Message, Recording};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// tf at its header stamps; an unstamped edge (stamp 0) at the log time of the message that carried it.
+/// tf at its header stamps; an unstamped edge (stamp 0) at the log time of the message that carried it. An edge whose
+/// stamps sit on another clock than its log times by one constant offset (a publisher stamping seconds since boot) is
+/// moved onto the log clock (clock::onto_log_clock); one that can't be is left as stamped.
 pub fn tf_tree(recording: &Recording) -> Result<TfTree> {
+    let logged = recording.tf_edges_logged()?;
+    let mut clocks: std::collections::HashMap<(&str, &str), Vec<(f64, f64)>> = std::collections::HashMap::new();
+    for (log, edge) in &logged {
+        clocks.entry((edge.header.frame_id.as_str(), edge.child.as_str())).or_default().push((*log, edge.header.ts()));
+    }
+    let shifts: std::collections::HashMap<(&str, &str), f64> = clocks.iter().map(|(key, samples)| (*key, crate::clock::onto_log_clock("tf", samples).unwrap_or(0.0))).collect();
     let mut tree = TfTree::default();
-    for (log, edge) in recording.tf_edges_logged()? {
+    for (log, edge) in &logged {
         let stamp = edge.header.ts();
-        tree.add(if stamp > 0.0 { stamp } else { log }, &edge.header.frame_id, &edge.child, iso(edge.translation, edge.rotation));
+        let at = if stamp > 0.0 { stamp + shifts[&(edge.header.frame_id.as_str(), edge.child.as_str())] } else { *log };
+        tree.add(at, &edge.header.frame_id, &edge.child, iso(edge.translation, edge.rotation));
     }
     tree.finish();
     Ok(tree)
