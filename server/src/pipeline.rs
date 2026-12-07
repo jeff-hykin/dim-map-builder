@@ -420,6 +420,8 @@ pub fn run_premap(data_dir: &Path, path: &Path, map: &str, options: &PremapOptio
         scans_from: source.note.clone(),
         tf_at: Some(tf.at),
         scan_context_source: mapping::premap::SCAN_CONTEXT_SOURCE.to_string(),
+        calibration: premap.calibration.as_ref().map_or_else(|| "none: the keyframes have no clouds".to_string(), |c| c.describe(mapping::premap::accept_bar(&options))),
+        calibration_ok: premap.calibration.as_ref().is_some_and(|c| c.max_confidence() >= mapping::premap::accept_bar(&options)),
     };
     pipeline::update(path, map, |state| state.premap = Some(record.clone()))?;
     Ok(record)

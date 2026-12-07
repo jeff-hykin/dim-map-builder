@@ -446,7 +446,7 @@ export interface GenerateStatus {
     premap: {
         present: boolean
         stale: boolean
-        record: { at: number; options: Record<string, any>; cloudStream: string; odometryStream: string; frame: string; worldFrame: string; scans: number; keyframes: number; unplaced: number; odometryEdges: number; loopEdges: number; landmarks: number; maxRangeM: number; scansFrom?: string } | null
+        record: { at: number; options: Record<string, any>; cloudStream: string; odometryStream: string; frame: string; worldFrame: string; scans: number; keyframes: number; unplaced: number; odometryEdges: number; loopEdges: number; landmarks: number; maxRangeM: number; scansFrom?: string; calibration?: string; calibrationOk?: boolean } | null
         defaults: Record<string, any>
         odometryStreams: string[]
     }

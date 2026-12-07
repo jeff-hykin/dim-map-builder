@@ -105,6 +105,11 @@ pub struct PremapRecord {
     /// when the corrected tf it was placed with was made
     pub tf_at: Option<f64>,
     pub scan_context_source: String,
+    /// GSC's calibration in a line (its sample counts and best confidence), and whether that reaches GSC's accept bar
+    #[serde(default)]
+    pub calibration: String,
+    #[serde(default)]
+    pub calibration_ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

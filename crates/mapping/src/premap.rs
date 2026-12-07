@@ -34,7 +34,8 @@ pub const ODOMETRY_EDGES: &str = "odometry_edges";
 pub const LOOP_EDGES: &str = "loop_edges";
 pub const SCAN_CONTEXT: &str = "scan_context";
 pub const LANDMARKS: &str = "landmarks";
-pub const LEAVES: [&str; 7] = [KEYFRAMES, KEYFRAME_POSES, KEYFRAME_ODOMETRY, ODOMETRY_EDGES, LOOP_EDGES, SCAN_CONTEXT, LANDMARKS];
+pub const CALIBRATION: &str = "calibration";
+pub const LEAVES: [&str; 8] = [KEYFRAMES, KEYFRAME_POSES, KEYFRAME_ODOMETRY, ODOMETRY_EDGES, LOOP_EDGES, SCAN_CONTEXT, LANDMARKS, CALIBRATION];
 
 /// GSC's Scan Context grid (its `scan_context_*` config); a consumer comparing against these must use the same.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -167,6 +168,8 @@ pub struct Premap {
     pub keyframes: Vec<Keyframe>,
     pub edges: Vec<Edge>,
     pub landmarks: Vec<LocationConstraint>,
+    /// GSC's ranked costs of the premap's own right and wrong fits (its relocalization confidence; GSC never makes them)
+    pub calibration: Option<dimos_gsc_pgo::relocalization::calibration::Calibration>,
 }
 
 /// The dimos stack's deskewed scans (dimSLAM's `deskewed_cloud`, each in its lidar's frame at the scan's end).
@@ -320,7 +323,7 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
     recording.for_each(&cloud_stream, |ts, message, _| {
         scans += 1;
         if scans % 32 == 0 {
-            progress(Progress { overall: None, stage: "GSC premap: keyframes".into(), stage_index: 0, stage_count: 2, done: scans as u64, total, note: format!("{} keyframes", made.len()) });
+            progress(Progress { overall: None, stage: "GSC premap: keyframes".into(), stage_index: 0, stage_count: 3, done: scans as u64, total, note: format!("{} keyframes", made.len()) });
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow::anyhow!(Cancelled));
             }
@@ -380,7 +383,7 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
     let mut keyframes = Vec::with_capacity(placed.len());
     for (k, (ts, local, pose, cloud)) in placed.into_iter().enumerate() {
         if k % 16 == 0 {
-            progress(Progress { overall: None, stage: "GSC premap: pose graph and scan context".into(), stage_index: 1, stage_count: 2, done: k as u64, total: keyframes.capacity() as u64, note: format!("{} loops", graph.loops.len()) });
+            progress(Progress { overall: None, stage: "GSC premap: pose graph and scan context".into(), stage_index: 1, stage_count: 3, done: k as u64, total: keyframes.capacity() as u64, note: format!("{} loops", graph.loops.len()) });
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow::anyhow!(Cancelled));
             }
@@ -408,7 +411,129 @@ pub fn compute(recording: &Recording, tree: &TfTree, world_frame: &str, map: &st
         .collect();
 
     let landmarks = landmarks(recording, tree, world_frame, map, options, tf_tolerance)?;
-    Ok(Premap { world_frame: world_frame.to_string(), frame, cloud_stream, odometry_stream, odometry_frame, scans, unplaced, outside_odometry: outside, max_range_m, keyframes, edges, landmarks })
+    progress(Progress { overall: None, stage: "GSC premap: calibration (its own right and wrong fits)".into(), stage_index: 2, stage_count: 3, done: 0, total: 1, note: format!("{} keyframes", keyframes.len()) });
+    let started = std::time::Instant::now();
+    let calibration = calibration(&keyframes, options, max_range_m);
+    if let Some(c) = &calibration {
+        eprintln!("map builder: GSC premap {} ({:.1} s)", c.describe(accept_bar(options)), started.elapsed().as_secs_f64());
+    }
+    Ok(Premap { world_frame: world_frame.to_string(), frame, cloud_stream, odometry_stream, odometry_frame, scans, unplaced, outside_odometry: outside, max_range_m, keyframes, edges, landmarks, calibration })
+}
+
+/// GSC's calibration for a premap already in the recording at `path` (its keyframes at their solved poses), written
+/// beside it as the premap step writes it: for a premap made before the step did.
+pub fn calibrate_existing(path: &Path, map: &str, options: &PremapOptions, generation: f64) -> Result<dimos_gsc_pgo::relocalization::calibration::Calibration> {
+    let recording = Recording::open(path)?;
+    let format = recording.format();
+    let mut poses: Vec<(f64, Iso)> = Vec::new();
+    recording.for_each(&crate::names::stream(format, map, KEYFRAME_POSES), |ts, message, _| {
+        if let Message::PoseStamped(p) = message {
+            poses.push((ts, iso(p.pose.position, p.pose.orientation)));
+        }
+        Ok(true)
+    })?;
+    let mut local: Vec<Iso> = Vec::new();
+    recording.for_each(&crate::names::stream(format, map, KEYFRAME_ODOMETRY), |_, message, _| {
+        if let Message::PoseStamped(p) = message {
+            local.push(iso(p.pose.position, p.pose.orientation));
+        }
+        Ok(true)
+    })?;
+    // the descriptors' settings, as the step wrote them
+    let mut scan_context: Option<serde_json::Value> = None;
+    recording.for_each_payload_of(&[&crate::names::stream(format, map, SCAN_CONTEXT)], None, |_, _, _, payload| {
+        scan_context = lcm::decode_string(payload).ok().and_then(|text| serde_json::from_str(&text).ok());
+        Ok(scan_context.is_none())
+    })?;
+    let scan_context = scan_context.with_context(|| format!("{} has no {map} scan_context: run the GSC premap step", path.display()))?;
+    let number = |key: &str| scan_context[key].as_f64().with_context(|| format!("scan_context has no {key}"));
+    let mut options = options.clone();
+    options.scan_context = ScanContextOptions {
+        rings: number("rings")? as usize,
+        sectors: number("sectors")? as usize,
+        max_range_m: number("max_range_m")?,
+        lidar_height_m: number("lidar_height_m")?,
+        scan_reach_share: number("scan_reach_share")?,
+        top_k: number("top_k")? as usize,
+        match_threshold: number("match_threshold")?,
+    };
+    let mut clouds: BTreeMap<usize, Vec<[f32; 3]>> = BTreeMap::new();
+    recording.for_each(&crate::names::stream(format, map, KEYFRAMES), |_, message, _| {
+        if let Message::Cloud(cloud) = message {
+            if let Some(k) = cloud.frame_id.strip_prefix("keyframe/").and_then(|k| k.parse().ok()) {
+                clouds.insert(k, cloud.points);
+            }
+        }
+        Ok(true)
+    })?;
+    drop(recording);
+    if poses.is_empty() || clouds.len() != poses.len() {
+        bail!("{} has {} keyframe poses and {} keyframe clouds for map {map}: run the GSC premap step", path.display(), poses.len(), clouds.len());
+    }
+    let keyframes: Vec<Keyframe> = poses
+        .iter()
+        .enumerate()
+        .map(|(k, (ts, pose))| Keyframe { ts: *ts, local: local.get(k).copied().unwrap_or(*pose), pose: *pose, cloud: clouds.remove(&k).unwrap_or_default(), descriptor: Vec::new(), ring_key: Vec::new() })
+        .collect();
+    let calibration = calibration(&keyframes, &options, options.scan_context.max_range_m).with_context(|| format!("map {map}'s keyframes have no clouds to calibrate"))?;
+    let row = db::NewRow { ts: poses[poses.len() - 1].0, pose: None, tags: None, payload: lcm::encode_string(&calibration.to_json()) };
+    let name = crate::names::stream(format, map, CALIBRATION);
+    match format {
+        Format::Db => db::write_rows(&mut db::Connection::open(path)?, &name, lcm::STRING_TYPE, &[row])?,
+        Format::Mcap => mcap_io::append_generated(path, &[mcap_io::GeneratedChannel::lcm(&name, lcm::STRING_TYPE, generation, vec![(row.ts, row.payload)])])?,
+    }
+    Ok(calibration)
+}
+
+/// GSC's accept bar for a placement (its relocalization_accept_probability at GSC's settings for this premap).
+pub fn accept_bar(options: &PremapOptions) -> f64 {
+    gsc_config(options).relocalization_accept_probability()
+}
+
+/// GSC's calibration of the keyframes (`dimos_gsc_pgo::relocalization::calibration`), at GSC's settings for this premap,
+/// each keyframe's candidates ranked by GSC's scan context over the place-recognition clouds GSC makes of the premap
+/// (`max_range_m` the descriptors' ring range).
+fn calibration(keyframes: &[Keyframe], options: &PremapOptions, max_range_m: f64) -> Option<dimos_gsc_pgo::relocalization::calibration::Calibration> {
+    use dimos_gsc_pgo::relocalization::premap as gsc;
+    let premap = gsc::Premap {
+        keyframes: keyframes
+            .iter()
+            .map(|k| {
+                let (rotation, position) = gsc_pose(&k.pose);
+                gsc::PremapKeyframe { time: k.ts, rotation, position, cloud: Some(std::sync::Arc::new(k.cloud.clone())), odometry: Some(gsc_pose(&k.local)) }
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let config = gsc_config(options);
+    let sc = &options.scan_context;
+    let descriptor_config = descriptor::Config { n_rings: sc.rings, n_sectors: sc.sectors, max_range_m, candidate_top_k: sc.top_k, match_threshold: sc.match_threshold, lidar_height_m: sc.lidar_height_m };
+    let descriptors: Vec<descriptor::Descriptor> = premap
+        .place_recognition_clouds(config.target_half_range(1), config.submap_resolution)
+        .iter()
+        .map(|cloud| cloud.as_ref().map_or_else(descriptor::Descriptor::empty, |c| descriptor::make_descriptor(c, &descriptor_config)))
+        .collect();
+    let ring_keys: Vec<descriptor::RingKey> = descriptors.iter().map(descriptor::make_ring_key).collect();
+    let span = 2 * config.target_half_range(1) + 1;
+    // as the live module proposes: ring-key top k outside the keyframe's own span, then the full descriptor under the threshold
+    let rank = |k: usize| -> Vec<(usize, f64)> {
+        if descriptors[k].is_empty() {
+            return Vec::new();
+        }
+        let others: Vec<usize> = (0..descriptors.len()).filter(|&j| j.abs_diff(k) > span && !descriptors[j].is_empty()).collect();
+        let keys: Vec<descriptor::RingKey> = others.iter().map(|&j| ring_keys[j].clone()).collect();
+        let mut ranked = descriptor::ring_key_distances(&ring_keys[k], &keys);
+        descriptor::order_closest(&mut ranked, 0, sc.top_k);
+        ranked
+            .iter()
+            .take(sc.top_k)
+            .filter_map(|&(_, i)| {
+                let (distance, shift) = descriptor::best_distance(&descriptors[k], &descriptors[others[i]]);
+                ((distance as f64) < sc.match_threshold).then(|| (others[i], descriptor::yaw_from_shift(shift, sc.sectors)))
+            })
+            .collect()
+    };
+    dimos_gsc_pgo::relocalization::calibration::compute(&premap, &config, &rank)
 }
 
 /// Each grouped AprilTag sighting (`april_tags`) placed in the world frame through the corrected tf at its time.
@@ -542,6 +667,11 @@ fn streams(premap: &Premap, options: &PremapOptions) -> Vec<Written> {
             db::NewRow { ts: l.ts, pose: Some(row_pose(&pose)), tags: Some(serde_json::json!({ "to_id": l.to_id })), payload: lcm::encode_location_constraint(l) }
         })
         .collect();
+    let calibration = premap
+        .calibration
+        .iter()
+        .map(|c| db::NewRow { ts: premap.keyframes.last().map_or(0.0, |k| k.ts), pose: None, tags: None, payload: lcm::encode_string(&c.to_json()) })
+        .collect();
     vec![
         Written { leaf: KEYFRAMES, kind: lcm::POINT_CLOUD2_TYPE, rows: keyframes },
         Written { leaf: KEYFRAME_POSES, kind: lcm::POSE_STAMPED_TYPE, rows: poses },
@@ -550,6 +680,7 @@ fn streams(premap: &Premap, options: &PremapOptions) -> Vec<Written> {
         Written { leaf: LOOP_EDGES, kind: lcm::ODOMETRY_TYPE, rows: edges(true) },
         Written { leaf: SCAN_CONTEXT, kind: lcm::STRING_TYPE, rows: scan_context },
         Written { leaf: LANDMARKS, kind: lcm::LOCATION_CONSTRAINT_TYPE, rows: landmarks },
+        Written { leaf: CALIBRATION, kind: lcm::STRING_TYPE, rows: calibration },
     ]
 }
 
@@ -751,6 +882,10 @@ mod tests {
             let stream = |leaf: &str| crate::names::stream(format, "v1", leaf);
             assert_eq!(counts[&stream(KEYFRAMES)], n);
             assert_eq!(counts[&stream(LOOP_EDGES)], loops.len());
+            // GSC's calibration: one JSON, every keyframe a right fit
+            let calibration = premap.calibration.as_ref().expect("a calibration");
+            assert_eq!((counts[&stream(CALIBRATION)], calibration.right.len()), (1, n), "{name}");
+            assert!(calibration.sigma > 0.0, "{name}");
             let recording = Recording::open(&path).unwrap();
             let mut clouds = Vec::new();
             recording
