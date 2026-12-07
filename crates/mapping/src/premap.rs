@@ -913,10 +913,11 @@ mod tests {
             let stream = |leaf: &str| crate::names::stream(format, "v1", leaf);
             assert_eq!(counts[&stream(KEYFRAMES)], n);
             assert_eq!(counts[&stream(LOOP_EDGES)], loops.len());
-            // GSC's calibration: one JSON, every keyframe a right fit
+            // GSC's calibration: one JSON, both kinds of fit, reaching GSC's accept bar on a looped room
             let calibration = premap.calibration.as_ref().expect("a calibration");
-            assert_eq!((counts[&stream(CALIBRATION)], calibration.right.len()), (1, n), "{name}");
-            assert!(calibration.sigma > 0.0, "{name}");
+            assert_eq!(counts[&stream(CALIBRATION)], 1, "{name}");
+            assert!(!calibration.right.is_empty() && !calibration.wrong.is_empty() && calibration.sigma > 0.0, "{name}");
+            assert!(calibration.max_confidence() >= accept_bar(&PremapOptions::default()), "{name}");
             let recording = Recording::open(&path).unwrap();
             let mut clouds = Vec::new();
             recording
