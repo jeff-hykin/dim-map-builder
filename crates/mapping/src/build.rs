@@ -211,13 +211,7 @@ impl Prepared {
 fn prepare(recording: &Recording, options: &BuildOptions) -> Result<Prepared> {
     let (stream, total) = pick_cloud_stream(recording, &options.cloud_stream)?;
     let mut notes = Vec::new();
-    // tf at its header stamps; an unstamped edge (stamp 0) at the log time of the message that carried it
-    let mut tree = TfTree::default();
-    for (log, edge) in recording.tf_edges_logged()? {
-        let stamp = edge.header.ts();
-        tree.add(if stamp > 0.0 { stamp } else { log }, &edge.header.frame_id, &edge.child, iso(edge.translation, edge.rotation));
-    }
-    tree.finish();
+    let tree = crate::frames::tf_tree(recording)?;
     // the scans' clock, from the first ones: their header stamps are looked up in tf as they are, or moved onto the
     // log clock when the device stamping them sits on another clock (clock::offset) and only that matches tf
     let mut first: Option<(f64, String, Option<[f64; 7]>)> = None;
