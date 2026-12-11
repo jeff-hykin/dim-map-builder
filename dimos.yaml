@@ -1,5 +1,5 @@
 title: Map Editor
-version: "0.3.16"
+version: "0.4.0"
 spec-version: v1.9 # the dimos.yaml spec version this file follows
 theme: 2 # reads only the --dimos-desktop--… theme variables, so Desktop serves /theme.css without the old short-name aliases
 uses:
