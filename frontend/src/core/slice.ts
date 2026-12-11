@@ -195,17 +195,17 @@ const PLAN_STYLES = {
         wallRim: [130, 212, 255],
         wallBody: [38, 78, 122],
         /** the walls' glow: their silhouette blurred (in raster cells) and tinted, drawn under them */
-        glow: { color: "rgba(80, 170, 255, 0.45)", cells: 2 } as { color: string; cells: number } | null,
-        grid: "rgba(140, 180, 230, 0.07)",
-        gridText: "rgba(140, 180, 230, 0.5)",
+        glow: { color: "rgba(80, 170, 255, 0.45)", cells: 2 } as { color: string; cells: number } | null, // theme-ok: kept: the plan's own blueprint look (no theme variable has these colors; the view group's would change the plan in every theme)
+        grid: "rgba(140, 180, 230, 0.07)", // theme-ok: kept: the plan's own blueprint look
+        gridText: "rgba(140, 180, 230, 0.5)", // theme-ok: kept: the plan's own blueprint look
     },
     light: {
         floor: [234, 233, 226],
         wallRim: [41, 60, 228],
         wallBody: [168, 178, 238],
         glow: null,
-        grid: "rgba(32, 33, 31, 0.08)",
-        gridText: "rgba(32, 33, 31, 0.5)",
+        grid: "rgba(32, 33, 31, 0.08)", // theme-ok: kept: the plan's own paper look
+        gridText: "rgba(32, 33, 31, 0.5)", // theme-ok: kept: the plan's own paper look
     },
 }
 export const PLAN_STYLE = { ...PLAN_STYLES.dark }

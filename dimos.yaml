@@ -1,6 +1,7 @@
 title: Map Editor
 version: "0.3.16"
-spec-version: v1.5 # the dimos.yaml spec version this file follows
+spec-version: v1.9 # the dimos.yaml spec version this file follows
+theme: 2 # reads only the --dimos-desktop--… theme variables, so Desktop serves /theme.css without the old short-name aliases
 uses:
     # The installed dimos's gateway: where recordings live, and Dimensional cloud (logging in is Desktop's Settings →
     # Dimensional account). The cloud routes need a Desktop with cloud uploads; an older Desktop doesn't serve them, so

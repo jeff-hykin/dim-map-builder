@@ -1,19 +1,20 @@
-// dim-app theme: the app looks like dimOS Desktop around it (Settings → Appearance), and keeps following it.
+// dim-app theme: the app looks like dimOS Desktop around it, in this browser's theme, and keeps following it.
 //
 //     import "./theme.css"   // (or <link rel="stylesheet" href=".../theme.css">)
-//     import { initTheme, onThemeChange, themeColors } from "https://esm.sh/gh/dimensionalOS/ddtk@v0.18.0/source/theme.js"
+//     import { initTheme, onTheme, onThemeChange, themeColors } from "./dim-app/source/theme.js"
 //     initTheme()                                   // Desktop's /theme.css + html[data-skin], body.science [+ .dark]
-//     onThemeChange(({ dark }) => renderer.setClearColor(themeColors().sceneBg))
+//     onTheme(({ values }) => renderer.setClearColor(values["--dimos-desktop--view--bg"].css))
 //     .drive-bar { bottom: calc(12px + var(--dim-inset-bottom)) }   // initTheme() also keeps --dim-inset-* current
 //
-// All theme values live in dimOS Desktop: it serves every skin's tokens as /theme.css (an app at /apps/<name>/ reaches
-// it as ../../theme.css), and theme.css here holds only components written against those tokens. initTheme() links
-// Desktop's stylesheet and sets html[data-skin] and html[data-corners] from what Desktop saved (localStorage
-// "portal.theme" / "portal.corners", Desktop's origin), and a change reaches every open app at once (the storage
-// event). The skin's color-scheme picks theme.css's light or dark structural rules (body.science.dark). Off Desktop:
-// theme.css's bundled Portal tokens.
+// All theme values live in dimOS Desktop: it serves every theme's variables as /theme.css (an app at /apps/<name>/
+// reaches it as ../../theme.css), and theme.css here holds only components written against them. Each browser picks
+// its own theme (theme_client.js: localStorage "dimos.theme", else the device's default); initTheme() links Desktop's
+// stylesheet, sets html[data-skin] to it and html[data-corners] from Desktop's corners ("portal.corners"), and follows
+// every change (the storage event, and the shell's "dimos-theme" message). The theme's color-scheme picks theme.css's
+// light or dark structural rules (body.science.dark). Off Desktop: theme.css's bundled Portal tokens.
+import { followTheme, onDesktop, onThemeState, themeState } from "./theme_client.js"
+export { onDesktop, onTheme } from "./theme_client.js"
 
-const SKIN_KEY = "portal.theme"
 const CORNERS_KEY = "portal.corners"
 const DESKTOP_THEME = "/theme.css"
 const listeners = new Set()
@@ -27,14 +28,13 @@ function stored(key) {
     }
 }
 
-/** Whether this page is one of Desktop's apps (served at /apps/<name>/, so Desktop's /theme.css is there). */
-export function onDesktop() {
-    return location.pathname.startsWith("/apps/")
-}
-
-/** Desktop's current skin id ("portal", "research", "vibeslop", …); "portal" off Desktop. */
+/** The theme this page shows ("portal", "research", a custom theme's id, …): this browser's pick, else the device's default; "portal" off Desktop. */
 export function desktopSkin() {
-    return (onDesktop() && stored(SKIN_KEY)) || "portal"
+    if (!onDesktop()) {
+        return "portal"
+    }
+    followTheme()
+    return themeState().id
 }
 
 /** True when the page is dark: the skin's color-scheme (its tokens) is dark. */
@@ -80,7 +80,10 @@ function apply() {
     const style = getComputedStyle(root)
     const dark = style.colorScheme.trim() !== "light"
     root.dataset.dimTheme = dark ? "portal" : "research"
-    root.toggleAttribute("data-dim-square", /^0(px)?$/.test(style.getPropertyValue("--radius-lg").trim()))
+    root.toggleAttribute(
+        "data-dim-square",
+        /^0(px)?$/.test(style.getPropertyValue("--dimos-desktop--effect--radius-lg").trim()),
+    )
     if (document.body) {
         document.body.classList.add("science")
         document.body.classList.toggle("dark", dark)
@@ -126,9 +129,13 @@ export function initTheme() {
         initInsets()
         themeFontsReady()
         linkDesktopTheme()
-        // Desktop saving a new skin or corners (in its own page or another tab) is a storage event here
+        // a new theme (this browser's pick, the device's default, the tweaker's preview) comes through theme_client.js
+        if (onDesktop()) {
+            onThemeState(apply)
+        }
+        // Desktop saving new corners (in its own page or another tab) is a storage event here
         addEventListener("storage", (event) => {
-            if (event.key === null || event.key === SKIN_KEY || event.key === CORNERS_KEY) {
+            if (event.key === null || event.key === CORNERS_KEY) {
                 apply()
             }
         })
@@ -218,21 +225,26 @@ export function themeColors() {
     const style = getComputedStyle(document.body ?? document.documentElement)
     const read = (name) => style.getPropertyValue(name).trim()
     return {
-        bg: read("--bg"),
-        card: read("--card"),
-        fg: read("--fg"),
-        mutedFg: read("--muted-fg"),
-        border: read("--border"),
-        primary: read("--primary"),
-        ok: read("--ok"),
-        warn: read("--warn"),
-        danger: read("--danger"),
-        info: read("--info"),
-        sceneBg: read("--scene-bg"),
-        sceneGrid: read("--scene-grid"),
-        sceneGridMajor: read("--scene-grid-major"),
-        cat: [read("--cat-1"), read("--cat-2"), read("--cat-3"), read("--cat-4")],
-        mono: read("--mono"),
-        sans: read("--sans"),
+        bg: read("--dimos-desktop--primary--bg--page"),
+        card: read("--dimos-desktop--overlay--card"),
+        fg: read("--dimos-desktop--primary--fg--normal"),
+        mutedFg: read("--dimos-desktop--primary--fg--muted"),
+        border: read("--dimos-desktop--line--normal"),
+        primary: read("--dimos-desktop--primary--fg--accent"),
+        ok: read("--dimos-desktop--primary--fg--ok"),
+        warn: read("--dimos-desktop--primary--fg--warn"),
+        danger: read("--dimos-desktop--primary--fg--danger"),
+        info: read("--dimos-desktop--primary--fg--info"),
+        sceneBg: read("--dimos-desktop--view--bg"),
+        sceneGrid: read("--dimos-desktop--view--grid"),
+        sceneGridMajor: read("--dimos-desktop--view--grid-major"),
+        cat: [
+            read("--dimos-desktop--chart--1"),
+            read("--dimos-desktop--chart--2"),
+            read("--dimos-desktop--chart--3"),
+            read("--dimos-desktop--chart--4"),
+        ],
+        mono: read("--dimos-desktop--font--mono"),
+        sans: read("--dimos-desktop--font--body"),
     }
 }

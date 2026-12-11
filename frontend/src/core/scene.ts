@@ -34,7 +34,7 @@ const AGENT = new THREE.Color(ANNOTATION_COLORS.agent)
 const SELECTED = new THREE.Color(ANNOTATION_COLORS.selected)
 const PREVIEW = new THREE.Color(ANNOTATION_COLORS.removal)
 /** dimos's named locations: the Controller's label color */
-const NAMED = "#ffd166"
+const NAMED = "#ffd166" // theme-ok: data: named locations keep the Controller's label color
 
 function percentileRange(values: Float32Array, axis: number, low = 0.05, high = 0.95): [number, number] {
     const count = values.length / 3
@@ -159,11 +159,11 @@ export class MapScene {
         scene.add(this.root)
         this.root.add(this.map.points, this.raw.points, this.preview.points)
         const resolution = this.viewer.resolution
-        this.#paths = new FatLines(resolution, { width: 3, color: 0xff3df2 })
-        this.#rawPath = new FatLines(resolution, { width: 1.5, color: 0x8a94a6, opacity: 0.7 })
-        this.#loops = new FatLines(resolution, { width: 2, color: 0xffb454 })
+        this.#paths = new FatLines(resolution, { width: 3, color: 0xff3df2 }) // theme-ok: data: the corrected path's color
+        this.#rawPath = new FatLines(resolution, { width: 1.5, color: 0x8a94a6, opacity: 0.7 }) // theme-ok: kept: the themes' muted grays differ from this one in most themes (hackerman green, research near-black), which would recolor the raw path
+        this.#loops = new FatLines(resolution, { width: 2, color: 0xffb454 }) // theme-ok: data: loop closures' color
         this.#boxes = new FatLines(resolution, { width: 2.5, vertexColors: true })
-        this.#regionLines = new FatLines(resolution, { width: 2, color: 0xffd166, dashed: false })
+        this.#regionLines = new FatLines(resolution, { width: 2, color: 0xffd166, dashed: false }) // theme-ok: data: region boxes use the selected annotation color
         this.root.add(this.#paths.object, this.#rawPath.object, this.#loops.object, this.#boxes.object, this.#regionLines.object, this.#labels.group, this.#annotationGroup)
 
         this.#gizmo = new TransformControls(this.viewer.camera, this.viewer.canvas)
@@ -1090,7 +1090,7 @@ export class MapScene {
         canvas.width = source.width
         canvas.height = source.height
         const context = canvas.getContext("2d")!
-        context.fillStyle = "#06090f"
+        context.fillStyle = "#06090f" // theme-ok: the agent's screenshot: the same in every theme
         context.fillRect(0, 0, canvas.width, canvas.height)
         context.drawImage(source, 0, 0)
         if (options.overlay) {
@@ -1130,7 +1130,7 @@ export class MapScene {
                 if (!a.visible || !b.visible) {
                     continue
                 }
-                context.strokeStyle = fixed === 0 ? "rgba(255, 95, 109, 0.85)" : offset % 5 === 0 ? "rgba(122, 240, 168, 0.45)" : "rgba(122, 240, 168, 0.18)"
+                context.strokeStyle = fixed === 0 ? "rgba(255, 95, 109, 0.85)" : offset % 5 === 0 ? "rgba(122, 240, 168, 0.45)" : "rgba(122, 240, 168, 0.18)" // theme-ok: the agent's screenshot: the same in every theme
                 context.beginPath()
                 context.moveTo(a.x, a.y)
                 context.lineTo(b.x, b.y)
@@ -1138,7 +1138,7 @@ export class MapScene {
                 if (Math.abs(offset) % 2 === 0) {
                     const label = axis === "x" ? project(fixed, cy, floorZ) : project(cx, fixed, floorZ)
                     if (label.visible && label.x > 0 && label.x < width && label.y > 0 && label.y < height) {
-                        context.fillStyle = "rgba(216, 230, 244, 0.85)"
+                        context.fillStyle = "rgba(216, 230, 244, 0.85)" // theme-ok: the agent's screenshot: the same in every theme
                         context.fillText(`${axis}=${fixed}`, label.x + 3, label.y - 7)
                     }
                 }
@@ -1146,7 +1146,7 @@ export class MapScene {
         }
         // axes at the origin
         const origin = project(0, 0, floorZ)
-        for (const [dx, dy, dz, color, name] of [[1, 0, 0, "#ff5f6d", "+x"], [0, 1, 0, "#7af0a8", "+y"], [0, 0, 1, "#7fc8f8", "+z"]] as const) {
+        for (const [dx, dy, dz, color, name] of [[1, 0, 0, "#ff5f6d", "+x"], [0, 1, 0, "#7af0a8", "+y"], [0, 0, 1, "#7fc8f8", "+z"]] as const) { // theme-ok: the agent's screenshot: the same in every theme
             const tip = project(dx, dy, floorZ + dz)
             if (origin.visible && tip.visible) {
                 context.strokeStyle = color
@@ -1161,7 +1161,7 @@ export class MapScene {
         }
         // annotation labels with their ids
         const annotations = this.#annotations
-        context.fillStyle = "#ffd166"
+        context.fillStyle = "#ffd166" // theme-ok: the agent's screenshot: the same in every theme
         for (const item of annotations?.boxes ?? []) {
             const at = project(item.box.center[0], item.box.center[1], item.box.center[2] + item.box.size[2] / 2)
             if (at.visible) {
@@ -1174,7 +1174,7 @@ export class MapScene {
                 context.fillText(`• ${item.label}`, at.x, at.y)
             }
         }
-        context.fillStyle = "rgba(216, 230, 244, 0.9)"
+        context.fillStyle = "rgba(216, 230, 244, 0.9)" // theme-ok: the agent's screenshot: the same in every theme
         context.fillText(`camera (${camera.position.toArray().map((v) => v.toFixed(1)).join(", ")}) → target (${target.toArray().map((v) => v.toFixed(1)).join(", ")}); grid 1 m on z=${floorZ.toFixed(2)}`, 10, height - 14)
     }
 }

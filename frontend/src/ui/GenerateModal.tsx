@@ -413,7 +413,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                         data-recorded-map={recorded}
                         title={`This recording already has a map: ${recorded}`}
                         description={`Its last message is used as the aggregated scan, so there's nothing to generate (and nothing is written into the recording). A voxel map is kept as it is.`}
-                        style={{ borderColor: "color-mix(in srgb, var(--ok) 55%, transparent)" }}
+                        style={{ borderColor: "color-mix(in srgb, var(--dimos-desktop--primary--fg--ok) 55%, transparent)" }}
                         actions={
                             <Button variant="primary" disabled={running} onClick={useRecorded} data-action="use-recorded-map">
                                 {`Use ${recorded}${built ? "…" : ""}`}

@@ -192,7 +192,7 @@ export function shareHtml(meta: SharedMap, packedVoxels: Uint8Array, gzippedView
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="generator" content="dimOS Map Editor">
 <title>${escapeHtml(meta.name)} · map</title>
-<style>html, body { margin: 0; height: 100%; background: #05070d; color-scheme: dark; overflow: hidden; }</style>
+<style>html, body { margin: 0; height: 100%; background: #05070d; color-scheme: dark; overflow: hidden; }/* theme-ok: the exported file opens off Desktop, so it keeps Portal's page color */</style>
 </head>
 <body>
 <div id="dim-share"></div>

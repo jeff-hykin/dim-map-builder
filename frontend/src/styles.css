@@ -5,17 +5,17 @@
 .pane { position: relative; height: 100%; overflow: hidden; flex: none; transition: width 300ms cubic-bezier(0.22, 1, 0.36, 1); }
 .pane-inner { position: absolute; top: 0; bottom: 0; }
 .pane-3d .pane-inner { left: 0; }
-.pane-2d .pane-inner { right: 0; background: var(--scene-bg, var(--bg)); }
-.pane-2d { box-shadow: -1px 0 0 var(--border); }
+.pane-2d .pane-inner { right: 0; background: var(--dimos-desktop--view--bg, var(--dimos-desktop--primary--bg--page)); }
+.pane-2d { box-shadow: -1px 0 0 var(--dimos-desktop--line--normal); }
 [data-mode="3d"] .pane-2d { box-shadow: none; }
 .scene3d { position: absolute; inset: 0; }
 [data-mode="2d"] .dr-scene-labels { display: none; }
 .split-divider { position: absolute; top: 0; bottom: 0; width: 9px; margin-left: -4px; cursor: col-resize; z-index: 3; }
-.split-divider:hover { background: linear-gradient(90deg, transparent 3px, var(--primary) 3px, var(--primary) 5px, transparent 5px); }
+.split-divider:hover { background: linear-gradient(90deg, transparent 3px, var(--dimos-desktop--primary--fg--accent) 3px, var(--dimos-desktop--primary--fg--accent) 5px, transparent 5px); }
 .sliding .split-divider { display: none; }
 .plan-view, .minimap-view { position: absolute; inset: 0; overflow: hidden; z-index: 1; touch-action: none; }
 .plan-view canvas, .minimap-view canvas { position: absolute; inset: 0; }
-.minimap-view { inset: 10px; border-radius: var(--radius-lg); border: 1px solid var(--border); }
+.minimap-view { inset: 10px; border-radius: var(--dimos-desktop--effect--radius-lg); border: 1px solid var(--dimos-desktop--line--normal); }
 
 /* a recording dragged over the page */
 .drop-overlay {
@@ -25,10 +25,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    border: 2px dashed var(--dr-primary, #4c8dff);
-    border-radius: 14px;
-    background: color-mix(in srgb, var(--dr-bg, #000) 70%, transparent);
-    color: var(--dr-text, #fff);
+    border: 2px dashed #4c8dff; /* theme-ok: kept, the drop overlay's own blue (the theme's accent differs in every theme) */
+    border-radius: 14px; /* theme-ok: kept, rounded even in square themes like Portal */
+    background: color-mix(in srgb, #000 70%, transparent); /* theme-ok: kept, a dark scrim in every theme under the white text */
+    color: #fff; /* theme-ok: kept, white on the dark scrim in every theme */
     font-size: 1.2rem;
     pointer-events: none;
 }

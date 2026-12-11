@@ -273,7 +273,7 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
         g.setTransform(ratio, 0, 0, ratio, 0, 0)
         g.clearRect(0, 0, width, height)
         if (!session || !raster) {
-            g.fillStyle = "#6c778c"
+            g.fillStyle = "#6c778c" // theme-ok: kept: today's gray; the themes' muted text differs by theme (near-black on light ones) and this is drawn on the plan's own floor
             g.font = "13px ui-monospace, monospace"
             g.fillText(!session ? "" : session.stage === "map" ? "loading the map…" : "Generate the map first.", 24, 40)
             return
@@ -358,7 +358,7 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
                 return
             }
             placed.push(rect)
-            g.fillStyle = "rgba(6, 9, 15, 0.72)"
+            g.fillStyle = "rgba(6, 9, 15, 0.72)" // theme-ok: kept: the label chip stays dark under its light text in every theme, as the plan's own look
             g.fillRect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1])
             g.fillStyle = color
             g.fillText(text, x, y)
@@ -450,10 +450,10 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
             g.beginPath()
             g.arc(sx, sy, minimap ? 3 : 6, 0, Math.PI * 2)
             g.fill()
-            g.strokeStyle = "#06090f"
+            g.strokeStyle = "#06090f" // theme-ok: kept: the point's outline matches the label chips, the same in every theme
             g.lineWidth = 2
             g.stroke()
-            label(point.name, sx + 9, sy + 4, "#d8e6f4")
+            label(point.name, sx + 9, sy + 4, "#d8e6f4") // theme-ok: kept: light text on the dark label chip in every theme (the themes' text color is dark on light themes)
         }
         // the named point being put down, pointing where it's dragged
         const draft = placing.current
@@ -476,8 +476,8 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
         if (active && active.path.length) {
             const state = modifyTool.get()
             const radius = active.tool === "erase" ? state.radius : active.tool === "fill_floor" ? state.fillRadius : active.tool === "straighten" ? state.band / 2 : state.width / 2
-            g.strokeStyle = active.tool === "erase" ? "rgba(255, 95, 109, 0.9)" : active.tool === "fill_floor" ? "rgba(110, 180, 255, 0.95)" : active.tool === "straighten" ? "rgba(255, 209, 102, 0.95)" : "rgba(122, 240, 168, 0.95)"
-            g.fillStyle = active.tool === "erase" ? "rgba(255, 95, 109, 0.25)" : active.tool === "fill_floor" ? "rgba(110, 180, 255, 0.25)" : active.tool === "straighten" ? "rgba(255, 209, 102, 0.18)" : "rgba(122, 240, 168, 0.3)"
+            g.strokeStyle = active.tool === "erase" ? "rgba(255, 95, 109, 0.9)" : active.tool === "fill_floor" ? "rgba(110, 180, 255, 0.95)" : active.tool === "straighten" ? "rgba(255, 209, 102, 0.95)" : "rgba(122, 240, 168, 0.95)" // theme-ok: data: tool cursors use the annotation colors
+            g.fillStyle = active.tool === "erase" ? "rgba(255, 95, 109, 0.25)" : active.tool === "fill_floor" ? "rgba(110, 180, 255, 0.25)" : active.tool === "straighten" ? "rgba(255, 209, 102, 0.18)" : "rgba(122, 240, 168, 0.3)" // theme-ok: data: tool cursors use the annotation colors
             g.lineCap = "round"
             g.lineJoin = "round"
             g.lineWidth = Math.max(2, radius * 2 * v.pixelsPerMeter)
@@ -544,7 +544,7 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
             g.closePath()
             g.fill()
             g.shadowBlur = 0
-            g.strokeStyle = "#06090f"
+            g.strokeStyle = "#06090f" // theme-ok: kept: the camera marker's outline matches the label chips, the same in every theme
             g.lineWidth = 1.5
             g.stroke()
             g.restore()

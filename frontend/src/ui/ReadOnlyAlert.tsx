@@ -18,7 +18,7 @@ export function ReadOnlyAlert({ session, doing, refresh }: { session: Session; d
             {doing} writes into the recording itself, and this user can't write to {session.recordingPath}. Run this in a terminal (this updates by itself once it's done):
             {session.writeFix && (
                 <Row gap={8} align="center" style={{ marginTop: 8 }}>
-                    <code data-write-fix style={{ flex: 1, padding: "6px 8px", borderRadius: 4, background: "var(--surface-2, rgba(127,127,127,.12))", fontFamily: "ui-monospace, monospace", fontSize: 12, overflowWrap: "anywhere", userSelect: "all" }}>{session.writeFix}</code>
+                    <code data-write-fix style={{ flex: 1, padding: "6px 8px", borderRadius: 4, background: "rgba(127,127,127,.12)" /* theme-ok: kept, a neutral gray that reads on every theme (the code background it stood in for was never defined) */, fontFamily: "ui-monospace, monospace", fontSize: 12, overflowWrap: "anywhere", userSelect: "all" }}>{session.writeFix}</code>
                     <Button size="sm" onClick={copy} data-action="copy-write-fix">{copied ? "Copied" : "Copy"}</Button>
                 </Row>
             )}

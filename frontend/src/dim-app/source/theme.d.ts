@@ -1,14 +1,14 @@
 // Types for theme.js
+export { onDesktop, onTheme } from "./theme_client.d.ts"
+export type { Theme, ThemeValues } from "./theme_client.d.ts"
 export type Corners = "sharp" | "rounded" | "theme"
 export type ThemeDetail = {
     dark: boolean
     theme: "portal" | "research"
-    /** Desktop's skin id ("portal", "research", "vibeslop", …) */
+    /** The theme this page shows ("portal", "research", a custom theme's id, …) */
     skin: string
     corners: Corners
 }
-/** Whether this page is one of Desktop's apps (served at /apps/<name>/, where Desktop's /theme.css is) */
-export function onDesktop(): boolean
 export function desktopSkin(): string
 export function corners(): Corners
 export function isDark(): boolean

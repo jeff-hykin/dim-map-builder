@@ -27,7 +27,7 @@ Math.random = () => {
 }
 
 // ---- storage: Desktop's skin choice is real, the rest is this page's own ----
-const SHARED = new Set(["portal.theme", "portal.corners"])
+const SHARED = new Set(["dimos.theme", "portal.theme", "portal.corners"])
 const own = new Map<string, string>()
 const real = { get: Storage.prototype.getItem, set: Storage.prototype.setItem, remove: Storage.prototype.removeItem }
 Storage.prototype.getItem = function (key: string) {

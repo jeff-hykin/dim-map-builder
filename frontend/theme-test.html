@@ -7,7 +7,7 @@
              (docs/theme-inventory.md lists them). The first-paint block is index.html's, plus the ?skin override. -->
         <style>
             html {
-                background: var(--bg, #05070d);
+                background: var(--dimos-desktop--primary--bg--page, #05070d);
                 color-scheme: dark;
             }
             /* a still page: nothing animates or transitions, so two shots of it match */
@@ -23,9 +23,10 @@
                 const skin = new URLSearchParams(location.search).get("skin")
                 try {
                     if (skin) {
+                        localStorage.setItem("dimos.theme", skin)
                         localStorage.setItem("portal.theme", skin)
                     }
-                    root.dataset.skin = skin || localStorage.getItem("portal.theme") || "portal"
+                    root.dataset.skin = skin || localStorage.getItem("dimos.theme") || localStorage.getItem("portal.theme") || "portal"
                     const corners = localStorage.getItem("portal.corners")
                     if (corners === "sharp" || corners === "rounded") {
                         root.dataset.corners = corners

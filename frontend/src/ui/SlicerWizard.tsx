@@ -159,7 +159,7 @@ export function SlicerWizard({ context, onClose, onStep }: { context: Context; o
         <>
             {(step === 2 || step === 3) && <AlignGrid />}
             {step === 3 && cropped && <CropOverlay context={context} draft={draft} z={zMid} onChange={setDraft} />}
-            <Card glass data-slicer-step={step} style={{ width: "min(380px, calc(100vw - 40px))", borderColor: "color-mix(in srgb, var(--warn) 45%, transparent)" }}>
+            <Card glass data-slicer-step={step} style={{ width: "min(380px, calc(100vw - 40px))", borderColor: "color-mix(in srgb, var(--dimos-desktop--primary--fg--warn) 45%, transparent)" }}>
                 <Stepper steps={STEPS.map((label) => ({ label }))} current={Math.max(0, Math.min(step, 4) - 1)} />
                 {step === 0 && <Text small muted>Flying out to the whole map…</Text>}
                 {step === 1 && (
@@ -239,11 +239,11 @@ function AlignGrid() {
         <svg data-align-grid style={OVERLAY}>
             <defs>
                 <pattern id="align-grid-small" width="40" height="40" patternUnits="userSpaceOnUse">
-                    <path d="M 40 0 L 0 0 0 40" fill="none" style={{ stroke: "color-mix(in srgb, var(--ok) 18%, transparent)" }} strokeWidth="1" />
+                    <path d="M 40 0 L 0 0 0 40" fill="none" style={{ stroke: "color-mix(in srgb, var(--dimos-desktop--primary--fg--ok) 18%, transparent)" }} strokeWidth="1" />
                 </pattern>
                 <pattern id="align-grid-big" width="200" height="200" patternUnits="userSpaceOnUse">
                     <rect width="200" height="200" fill="url(#align-grid-small)" />
-                    <path d="M 200 0 L 0 0 0 200" fill="none" style={{ stroke: "color-mix(in srgb, var(--ok) 40%, transparent)" }} strokeWidth="1" />
+                    <path d="M 200 0 L 0 0 0 200" fill="none" style={{ stroke: "color-mix(in srgb, var(--dimos-desktop--primary--fg--ok) 40%, transparent)" }} strokeWidth="1" />
                 </pattern>
             </defs>
             <rect width="100%" height="100%" fill="url(#align-grid-big)" />
@@ -311,15 +311,15 @@ function CropOverlay({ context, draft, z, onChange }: { context: Context; draft:
     const handles: [string, number[]][] = [["sw", sw], ["se", se], ["ne", ne], ["nw", nw], ["s", mid(sw, se)], ["e", mid(se, ne)], ["n", mid(ne, nw)], ["w", mid(nw, sw)]]
     return (
         <svg ref={svg} data-crop-overlay style={OVERLAY}>
-            <path d={`M 0 0 H 10000 V 10000 H 0 Z ${path}`} style={{ fill: "color-mix(in srgb, var(--bg) 55%, transparent)" }} fillRule="evenodd" />
-            <path d={path} strokeWidth="2" data-crop-body style={{ cursor: "move", fill: "color-mix(in srgb, var(--warn) 4%, transparent)", stroke: "var(--warn)", pointerEvents: "all", touchAction: "none" }} onPointerDown={drag("move")} />
+            <path d={`M 0 0 H 10000 V 10000 H 0 Z ${path}`} style={{ fill: "color-mix(in srgb, var(--dimos-desktop--primary--bg--page) 55%, transparent)" }} fillRule="evenodd" />
+            <path d={path} strokeWidth="2" data-crop-body style={{ cursor: "move", fill: "color-mix(in srgb, var(--dimos-desktop--primary--fg--warn) 4%, transparent)", stroke: "var(--dimos-desktop--primary--fg--warn)", pointerEvents: "all", touchAction: "none" }} onPointerDown={drag("move")} />
             {handles.map(([name, [x, y]]) => {
                 const cursor = name.length === 2 ? "nwse-resize" : name === "e" || name === "w" ? "ew-resize" : "ns-resize"
                 // a finger-sized (36 px) invisible target around each 14 px handle
                 return (
                     <g key={name} onPointerDown={drag(name)} data-crop-handle={name} style={{ pointerEvents: "all", touchAction: "none", cursor }}>
                         <rect x={x - 18} y={y - 18} width={36} height={36} style={{ fill: "transparent" }} />
-                        <rect x={x - 7} y={y - 7} width={14} height={14} rx={3} style={{ fill: "var(--warn)", stroke: "var(--bg)", strokeWidth: 1.5 }} />
+                        <rect x={x - 7} y={y - 7} width={14} height={14} rx={3} style={{ fill: "var(--dimos-desktop--primary--fg--warn)", stroke: "var(--dimos-desktop--primary--bg--page)", strokeWidth: 1.5 }} />
                     </g>
                 )
             })}
