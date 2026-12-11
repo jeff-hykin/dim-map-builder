@@ -1,0 +1,191 @@
+{
+ "tags": {
+  "cameraStream": "",
+  "cameraInfoStream": "",
+  "markerLength": 0.1,
+  "dictionary": "DICT_APRILTAG_36h11",
+  "raw": true,
+  "grouped": true,
+  "gates": {
+   "minSharpness": 60.0,
+   "maxReprojPx": 2.0,
+   "minTagPx": 24.0,
+   "maxDistanceM": 3.0,
+   "maxViewAngleDeg": 45.0,
+   "maxLinearSpeedMps": 0.5,
+   "maxAngularSpeedDps": 50.0
+  },
+  "grouping": {
+   "clusterGapSec": 5.0,
+   "minObservations": 3,
+   "huberDeltaM": 0.05,
+   "rotationWeightMPerRad": 0.5
+  },
+  "exclude": [],
+  "every": 1
+ },
+ "tf": {
+  "cloudStream": "",
+  "sensorFrame": "",
+  "grandparent": "",
+  "useTags": false,
+  "excludeTags": [],
+  "gates": {
+   "minSharpness": 60.0,
+   "maxReprojPx": 2.0,
+   "minTagPx": 24.0,
+   "maxDistanceM": 3.0,
+   "maxViewAngleDeg": 45.0,
+   "maxLinearSpeedMps": 0.5,
+   "maxAngularSpeedDps": 50.0
+  },
+  "quality": "fast",
+  "keyframeTranslationM": 0.5,
+  "keyframeRotationDeg": 10.0,
+  "odometry": {
+   "rollPitchVar": 1e-08,
+   "yawVar": 1e-05,
+   "xyVar": 0.0001,
+   "zVar": 1e-06
+  },
+  "pgo": {
+   "key_pose_delta_trans": 0.5,
+   "key_pose_delta_deg": 10.0,
+   "loop_search_radius": 2.0,
+   "loop_time_thresh": 20.0,
+   "loop_score_thresh": 0.3,
+   "loop_submap_half_range": 10,
+   "min_icp_inliers": 10,
+   "min_keyframes_for_loop_search": 10,
+   "submap_resolution": 0.2,
+   "min_loop_detect_duration": 5.0,
+   "max_icp_iterations": 50,
+   "max_icp_correspondence_dist": 1.0,
+   "odom_rot_var": 1e-06,
+   "odom_trans_var_xy": 0.0001,
+   "odom_trans_var_z": 1e-06,
+   "loop_rot_var": 0.05
+  },
+  "stitch": {
+   "closureSpacing": 2.0,
+   "icpRadiusM": 4.0,
+   "icpMinDtS": 25.0,
+   "icpMaxCorrM": 0.6,
+   "icpVoxelM": 0.15,
+   "icpFitnessMin": 0.45,
+   "icpRmseMaxM": 0.25,
+   "icpHuberDelta": 1.345,
+   "icpRotVar": 0.0004,
+   "icpTransVar": 0.0025,
+   "submapHalfS": 1.0,
+   "lmMaxIterations": 200,
+   "scanVoxel": 0.05,
+   "inPlace": true
+  },
+  "every": 1,
+  "tfTolerance": 0.5,
+  "rateHz": 10.0
+ },
+ "globalMap": {
+  "useCorrectedTf": true,
+  "build": {
+   "cloudStream": "",
+   "worldFrame": "",
+   "sensorFrame": "",
+   "voxelSize": 0.05000000074505806,
+   "maxRange": 30.0,
+   "loopClosure": true,
+   "every": 1,
+   "tfTolerance": 0.5,
+   "pgo": {
+    "key_pose_delta_trans": 0.5,
+    "key_pose_delta_deg": 10.0,
+    "loop_search_radius": 2.0,
+    "loop_time_thresh": 20.0,
+    "loop_score_thresh": 0.3,
+    "loop_submap_half_range": 10,
+    "min_icp_inliers": 10,
+    "min_keyframes_for_loop_search": 10,
+    "submap_resolution": 0.2,
+    "min_loop_detect_duration": 5.0,
+    "max_icp_iterations": 50,
+    "max_icp_correspondence_dist": 1.0,
+    "odom_rot_var": 1e-06,
+    "odom_trans_var_xy": 0.0001,
+    "odom_trans_var_z": 1e-06,
+    "loop_rot_var": 0.05
+   },
+   "rayTracing": true,
+   "ray": {
+    "shadowDepth": 0.10000000149011612,
+    "graceDepth": 0.20000000298023224,
+    "minHealth": -1,
+    "maxHealth": 5,
+    "grazeCos": 0.699999988079071,
+    "raySubsample": 1
+   }
+  },
+  "decimation": {
+   "voxel": 0.0,
+   "removeOutliers": true,
+   "neighbors": 20,
+   "stdRatio": 2.0
+  },
+  "rrd": {
+   "enabled": false,
+   "streams": [],
+   "map": true,
+   "tags": true,
+   "trajectory": true
+  },
+  "tf": null,
+  "tags": null,
+  "premap": null
+ },
+ "premap": {
+  "cloudStream": "",
+  "odometryStream": "",
+  "bodyFrame": "base_link",
+  "keyframeDistanceM": 0.5,
+  "keyframeRotationDeg": 10.0,
+  "aggregatePoints": 2000,
+  "voxelM": 0.1,
+  "dropReseenPoints": true,
+  "scanContext": {
+   "rings": 20,
+   "sectors": 60,
+   "maxRangeM": 0.0,
+   "lidarHeightM": 2.0,
+   "scanReachShare": 0.95,
+   "topK": 10,
+   "matchThreshold": 0.4
+  },
+  "landmarkPrefix": "apriltag/",
+  "tagPositionSdM": 0.05,
+  "tagRotationSdRad": -1.0
+ },
+ "dictionaries": [
+  "DICT_APRILTAG_36h11",
+  "DICT_APRILTAG_36h10",
+  "DICT_APRILTAG_25h9",
+  "DICT_APRILTAG_16h5",
+  "DICT_4X4_50",
+  "DICT_4X4_100",
+  "DICT_4X4_250",
+  "DICT_4X4_1000",
+  "DICT_5X5_50",
+  "DICT_5X5_100",
+  "DICT_5X5_250",
+  "DICT_5X5_1000",
+  "DICT_6X6_50",
+  "DICT_6X6_100",
+  "DICT_6X6_250",
+  "DICT_6X6_1000",
+  "DICT_7X7_50",
+  "DICT_7X7_100",
+  "DICT_7X7_250",
+  "DICT_7X7_1000",
+  "DICT_ARUCO_ORIGINAL",
+  "DICT_ARUCO_MIP_36h12"
+ ]
+}

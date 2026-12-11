@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <!-- theme-test: the page's views on fixed sample data (src/theme_test), for screenshots in every skin.
+             ?skin=<id> picks the skin (and saves it as the choice, as Desktop does); ?section=<name> shows one view
+             (docs/theme-inventory.md lists them). The first-paint block is index.html's, plus the ?skin override. -->
+        <style>
+            html {
+                background: var(--bg, #05070d);
+                color-scheme: dark;
+            }
+            /* a still page: nothing animates or transitions, so two shots of it match */
+            *, *::before, *::after {
+                animation: none !important;
+                transition: none !important;
+                caret-color: transparent !important;
+            }
+        </style>
+        <script>
+            {
+                const root = document.documentElement
+                const skin = new URLSearchParams(location.search).get("skin")
+                try {
+                    if (skin) {
+                        localStorage.setItem("portal.theme", skin)
+                    }
+                    root.dataset.skin = skin || localStorage.getItem("portal.theme") || "portal"
+                    const corners = localStorage.getItem("portal.corners")
+                    if (corners === "sharp" || corners === "rounded") {
+                        root.dataset.corners = corners
+                    }
+                } catch {
+                    root.dataset.skin = skin || "portal"
+                }
+                if (location.pathname.startsWith("/apps/")) {
+                    document.write('<link rel="stylesheet" href="/theme.css" data-dim-desktop-theme>')
+                }
+            }
+        </script>
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+        <meta name="color-scheme" content="light dark" />
+        <link rel="icon" href="./icon.svg" />
+        <title>Map Editor theme test</title>
+    </head>
+    <body>
+        <div id="root"></div>
+        <script type="module" src="./src/theme_test/main.tsx"></script>
+    </body>
+</html>

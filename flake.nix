@@ -50,7 +50,7 @@
                         }.${pkgs.stdenv.hostPlatform.system};
                     };
 
-                    pageFiles = frontendFiles [ ./frontend/deno.json ./frontend/deno.lock ./frontend/tsconfig.json ./frontend/index.html ./frontend/vite.config.ts ./frontend/vite.share.config.ts ./frontend/dev ./frontend/tools ./frontend/src ./frontend/public ];
+                    pageFiles = frontendFiles [ ./frontend/deno.json ./frontend/deno.lock ./frontend/tsconfig.json ./frontend/index.html ./frontend/theme-test.html ./frontend/vite.config.ts ./frontend/vite.share.config.ts ./frontend/dev ./frontend/tools ./frontend/src ./frontend/public ];
                     # both vite builds: the page, then the shared map's viewer into the same dist
                     viteBuild = "deno run -A --cached-only --node-modules-dir=manual npm:vite build --logLevel warn && deno run -A --cached-only --node-modules-dir=manual npm:vite build -c vite.share.config.ts --logLevel warn";
                     # dimos-react's source at its tag (frontend/tools/esm_fetch.ts): a vite build with network that

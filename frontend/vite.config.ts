@@ -25,5 +25,6 @@ export default defineConfig({
             "/gateways": { target: desktop, changeOrigin: true },
         },
     },
-    build: { target: "es2022", chunkSizeWarningLimit: 1500 },
+    // theme-test.html: every themed view on fixed sample data with the backend stubbed, for theme screenshots (src/theme_test)
+    build: { target: "es2022", chunkSizeWarningLimit: 1500, rollupOptions: { input: { index: "index.html", "theme-test": "theme-test.html" } } },
 })
