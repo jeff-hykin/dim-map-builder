@@ -1,20 +1,8 @@
 title: Map Editor
 version: "0.4.0"
-spec-version: v1.10 # the dimos.yaml spec version this file follows
+spec-version: v1.9 # the dimos.yaml spec version this file follows
 theme: 2 # reads only the --dimos-desktop--… theme variables, so Desktop serves /theme.css without the old short-name aliases
 uses:
-    "@css":
-        - --dim-inset-bottom
-        - --dimos-desktop--effect--radius-lg
-        - --dimos-desktop--icon--primary
-        - --dimos-desktop--icon--secondary
-        - --dimos-desktop--line--normal
-        - --dimos-desktop--mode--dark
-        - --dimos-desktop--primary--bg--page
-        - --dimos-desktop--primary--fg--accent
-        - --dimos-desktop--primary--fg--ok
-        - --dimos-desktop--primary--fg--warn
-        - --dimos-desktop--view--bg
     # The installed dimos's gateway: where recordings live, and Dimensional cloud (logging in is Desktop's Settings →
     # Dimensional account). The cloud routes need a Desktop with cloud uploads; an older Desktop doesn't serve them, so
     # it won't install this version.
