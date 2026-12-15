@@ -81,8 +81,8 @@ fn replace_in_db(path: &Path, parent: &str, child: &str, samples: &[Sample]) -> 
             }
             Ok(true)
         })?;
-        let table = format!("\"{}\"", stream.name.replace('"', "\"\""));
-        let blob = format!("\"{}_blob\"", stream.name.replace('"', "\"\""));
+        let table = db::quote(&stream.name);
+        let blob = db::quote(&format!("{}_blob", stream.name));
         for (id, payload) in changes {
             match payload {
                 Some(payload) => {

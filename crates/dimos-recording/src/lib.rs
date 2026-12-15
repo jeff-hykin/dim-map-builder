@@ -332,7 +332,7 @@ impl Recording {
                 let mut range: Option<(f64, f64)> = None;
                 for stream in streams {
                     let found: Option<(Option<f64>, Option<f64>)> = connection
-                        .query_row(&format!("SELECT min(ts), max(ts) FROM \"{}\"", stream.name.replace('"', "\"\"")), [], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .query_row(&format!("SELECT min(ts), max(ts) FROM {}", db::quote(&stream.name)), [], |row| Ok((row.get(0)?, row.get(1)?)))
                         .ok();
                     if let Some((Some(lo), Some(hi))) = found {
                         range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
