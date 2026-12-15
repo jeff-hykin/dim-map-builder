@@ -45,7 +45,8 @@ pub fn open_read(path: &Path) -> Result<Connection> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
-fn quote(name: &str) -> String {
+/// `name` as an SQL identifier: double-quoted with any `"` inside doubled, so a stream name from a file can't end the quote.
+pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -313,6 +314,41 @@ mod tests {
         assert_eq!(serde_json::from_str::<serde_json::Value>(rows[0].tags.as_deref().unwrap()).unwrap()["marker_id"], 7);
         delete_stream(&db, "tags").unwrap();
         assert!(streams(&db).unwrap().iter().all(|s| s.name != "tags"));
+    }
+
+    /// stream names come from the recording's `_streams` table, so hostile ones must read and write only their own tables
+    #[test]
+    fn hostile_stream_names_touch_only_their_own_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Connection::open(dir.path().join("x.db")).unwrap();
+        db.execute_batch("CREATE TABLE victim (x INTEGER); INSERT INTO victim VALUES (1);").unwrap();
+        let hostile = [r#"a" UNION SELECT 1 --"#, r#"b"; DROP TABLE victim; --"#, "c' OR 1=1 --", "d; DELETE FROM victim", "e f/g"];
+        for (index, name) in hostile.iter().enumerate() {
+            write_stream(&mut db, name, "std_msgs.String", &[(index as f64, vec![index as u8])]).unwrap();
+        }
+        let mut names: Vec<String> = streams(&db).unwrap().into_iter().map(|stream| stream.name).collect();
+        names.sort();
+        let mut expected: Vec<String> = hostile.iter().map(|name| name.to_string()).collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        for (index, name) in hostile.iter().enumerate() {
+            assert_eq!(count(&db, name), 1, "{name:?}");
+            assert_eq!(latest(&db, name).unwrap(), Some((index as f64, vec![index as u8])), "{name:?}");
+            append_rows(&db, name, &[NewRow::new(10.0, vec![9])]).unwrap();
+            let stream = streams(&db).unwrap().into_iter().find(|stream| stream.name == *name).unwrap();
+            let mut seen = Vec::new();
+            for_each(&db, &stream, |row| {
+                seen.push((row.ts, row.payload));
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(seen, vec![(index as f64, vec![index as u8]), (10.0, vec![9])], "{name:?}");
+        }
+        for name in hostile {
+            delete_stream(&db, name).unwrap();
+        }
+        assert!(streams(&db).unwrap().is_empty());
+        assert_eq!(db.query_row("SELECT count(*) FROM victim", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]
