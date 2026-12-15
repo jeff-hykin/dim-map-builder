@@ -204,9 +204,9 @@ pub fn save(workspace: &Workspace, mut progress: impl FnMut(u64, u64)) -> Result
             for name in stale {
                 connection.execute_batch(&format!(
                     "DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};",
-                    db::quote(&name),
-                    db::quote(&format!("{name}_blob")),
-                    db::quote(&format!("{name}_rtree"))
+                    db::quote(&name)?,
+                    db::quote(&format!("{name}_blob"))?,
+                    db::quote(&format!("{name}_rtree"))?
                 ))?;
                 connection.execute("DELETE FROM _streams WHERE name = ?1", [&name])?;
             }

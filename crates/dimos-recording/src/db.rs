@@ -37,7 +37,7 @@ fn has_blobs(db: &Connection, name: &str) -> Result<bool> {
 }
 
 fn has_tags(db: &Connection, name: &str) -> bool {
-    db.prepare(&format!("SELECT * FROM {} LIMIT 0", quote(name))).is_ok_and(|statement| statement.column_names().contains(&"tags"))
+    quote(name).is_ok_and(|table| db.prepare(&format!("SELECT * FROM {table} LIMIT 0")).is_ok_and(|statement| statement.column_names().contains(&"tags")))
 }
 
 pub fn open_read(path: &Path) -> Result<Connection> {
@@ -45,9 +45,12 @@ pub fn open_read(path: &Path) -> Result<Connection> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
-/// `name` as an SQL identifier: double-quoted with any `"` inside doubled, so a stream name from a file can't end the quote.
-pub fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+/// `name` as an SQL identifier: double-quoted with any `"` inside doubled, so a stream name from a file can't end the quote; a NUL can't be quoted.
+pub fn quote(name: &str) -> Result<String> {
+    if name.contains('\0') {
+        bail!("table name {name:?} contains a NUL byte");
+    }
+    Ok(format!("\"{}\"", name.replace('"', "\"\"")))
 }
 
 /// `dimos.msgs.sensor_msgs.PointCloud2.PointCloud2` → `sensor_msgs.PointCloud2`
@@ -84,12 +87,13 @@ pub fn stream_list(db: &Connection) -> Result<Vec<DbStream>> {
 }
 
 pub fn count(db: &Connection, name: &str) -> u64 {
-    db.query_row(&format!("SELECT count(*) FROM {}", quote(name)), [], |row| row.get(0)).unwrap_or(0)
+    // a name that can't be quoted names no table: like a missing one, it counts 0
+    quote(name).map_or(0, |table| db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap_or(0))
 }
 
 /// Whether a stream has a row (without counting them).
 pub fn has_rows(db: &Connection, name: &str) -> bool {
-    db.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {})", quote(name)), [], |row| row.get(0)).unwrap_or(false)
+    quote(name).is_ok_and(|table| db.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {table})"), [], |row| row.get(0)).unwrap_or(false))
 }
 
 pub fn decode_blob(codec: &str, data: &[u8]) -> Result<Vec<u8>> {
@@ -111,8 +115,8 @@ pub fn for_each(db: &Connection, stream: &DbStream, mut each: impl FnMut(DbRow) 
     if !has_blobs(db, &stream.name)? {
         return Ok(());
     }
-    let table = quote(&stream.name);
-    let blob = quote(&format!("{}_blob", stream.name));
+    let table = quote(&stream.name)?;
+    let blob = quote(&format!("{}_blob", stream.name))?;
     let mut statement = db.prepare(&format!(
         "SELECT m.ts, m.pose_x, m.pose_y, m.pose_z, m.pose_qx, m.pose_qy, m.pose_qz, m.pose_qw, m.id{} \
          FROM {table} AS m WHERE EXISTS (SELECT 1 FROM {blob} AS b WHERE b.id = m.id) ORDER BY m.ts",
@@ -166,7 +170,7 @@ pub fn write_stream(db: &mut Connection, name: &str, kind: &str, rows: &[(f64, V
 /// Drops stream `name` (its tables and its `_streams` row), if it's there.
 pub fn delete_stream(db: &Connection, name: &str) -> Result<()> {
     for suffix in ["", "_blob", "_rtree", "_vec"] {
-        db.execute_batch(&format!("DROP TABLE IF EXISTS {}", quote(&format!("{name}{suffix}"))))?;
+        db.execute_batch(&format!("DROP TABLE IF EXISTS {}", quote(&format!("{name}{suffix}"))?))?;
     }
     if db.query_row("SELECT count(*) FROM sqlite_master WHERE name = '_streams'", [], |row| row.get::<_, i64>(0))? > 0 {
         db.execute("DELETE FROM _streams WHERE name = ?1", [name])?;
@@ -176,16 +180,16 @@ pub fn delete_stream(db: &Connection, name: &str) -> Result<()> {
 
 /// Appends rows to an existing stream (its codec must be plain `lcm`).
 pub fn append_rows(db: &Connection, name: &str, rows: &[NewRow]) -> Result<()> {
-    let table = quote(name);
+    let table = quote(name)?;
     let has_tags = db.prepare(&format!("SELECT * FROM {table} LIMIT 0"))?.column_names().contains(&"tags");
     let mut meta = db.prepare(&format!(
         "INSERT INTO {table} (ts, pose_x, pose_y, pose_z, pose_qx, pose_qy, pose_qz, pose_qw{}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8{})",
         if has_tags { ", tags" } else { "" },
         if has_tags { ", jsonb(?9)" } else { "" }
     ))?;
-    let mut blob = db.prepare(&format!("INSERT INTO {} (id, data) VALUES (?1, ?2)", quote(&format!("{name}_blob"))))?;
+    let mut blob = db.prepare(&format!("INSERT INTO {} (id, data) VALUES (?1, ?2)", quote(&format!("{name}_blob"))?))?;
     let rtree_exists = db.query_row("SELECT count(*) FROM sqlite_master WHERE name = ?1", [format!("{name}_rtree")], |row| row.get::<_, i64>(0))? > 0;
-    let mut rtree = if rtree_exists { Some(db.prepare(&format!("INSERT INTO {} VALUES (?1, ?2, ?2, ?3, ?3, ?4, ?4)", quote(&format!("{name}_rtree"))))?) } else { None };
+    let mut rtree = if rtree_exists { Some(db.prepare(&format!("INSERT INTO {} VALUES (?1, ?2, ?2, ?3, ?3, ?4, ?4)", quote(&format!("{name}_rtree"))?))?) } else { None };
     for row in rows {
         let p: [Option<f64>; 7] = match row.pose {
             Some(pose) => pose.map(Some),
@@ -211,7 +215,7 @@ pub fn write_rows(db: &mut Connection, name: &str, kind: &str, rows: &[NewRow]) 
     let tx = db.transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS _streams (name TEXT PRIMARY KEY, config TEXT NOT NULL)")?;
     for suffix in ["", "_blob", "_rtree", "_vec"] {
-        tx.execute_batch(&format!("DROP TABLE IF EXISTS {}", quote(&format!("{name}{suffix}"))))?;
+        tx.execute_batch(&format!("DROP TABLE IF EXISTS {}", quote(&format!("{name}{suffix}"))?))?;
     }
     let config = serde_json::json!({
         "payload_module": payload_module(kind),
@@ -223,15 +227,15 @@ pub fn write_rows(db: &mut Connection, name: &str, kind: &str, rows: &[NewRow]) 
         "notifier": { "class": "dimos.memory2.notifier.subject.SubjectNotifier", "config": {} },
     });
     tx.execute("INSERT OR REPLACE INTO _streams (name, config) VALUES (?1, ?2)", (name, config.to_string()))?;
-    let table = quote(name);
+    let table = quote(name)?;
     tx.execute_batch(&format!(
         "CREATE TABLE {table} (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, value NUMERIC, \
          pose_x REAL, pose_y REAL, pose_z REAL, pose_qx REAL, pose_qy REAL, pose_qz REAL, pose_qw REAL, \
          tags BLOB DEFAULT (jsonb('{{}}')));
          CREATE TABLE {} (id INTEGER PRIMARY KEY, data BLOB NOT NULL);
          CREATE VIRTUAL TABLE {} USING rtree(id, x_min, x_max, y_min, y_max, z_min, z_max);",
-        quote(&format!("{name}_blob")),
-        quote(&format!("{name}_rtree")),
+        quote(&format!("{name}_blob"))?,
+        quote(&format!("{name}_rtree"))?,
     ))?;
     append_rows(&tx, name, rows)?;
     tx.commit()?;
@@ -248,7 +252,7 @@ pub fn latest(db: &Connection, name: &str) -> Result<Option<(f64, Vec<u8>)>> {
     let codec = serde_json::from_str::<serde_json::Value>(&config).ok().and_then(|c| c["codec_id"].as_str().map(String::from)).unwrap_or("lcm".into());
     let row: Option<(f64, Vec<u8>)> = db
         .query_row(
-            &format!("SELECT m.ts, b.data FROM {} AS m JOIN {} AS b ON b.id = m.id ORDER BY m.ts DESC LIMIT 1", quote(name), quote(&format!("{name}_blob"))),
+            &format!("SELECT m.ts, b.data FROM {} AS m JOIN {} AS b ON b.id = m.id ORDER BY m.ts DESC LIMIT 1", quote(name)?, quote(&format!("{name}_blob"))?),
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -314,6 +318,12 @@ mod tests {
         assert_eq!(serde_json::from_str::<serde_json::Value>(rows[0].tags.as_deref().unwrap()).unwrap()["marker_id"], 7);
         delete_stream(&db, "tags").unwrap();
         assert!(streams(&db).unwrap().iter().all(|s| s.name != "tags"));
+    }
+
+    #[test]
+    fn a_name_with_a_nul_byte_is_refused_not_quoted() {
+        assert_eq!(quote("foo\0bar").unwrap_err().to_string(), r#"table name "foo\0bar" contains a NUL byte"#);
+        assert_eq!(quote(r#"a"b"#).unwrap(), r#""a""b""#);
     }
 
     /// stream names come from the recording's `_streams` table, so hostile ones must read and write only their own tables
