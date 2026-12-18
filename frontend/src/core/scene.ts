@@ -152,6 +152,8 @@ export class MapScene {
     #annotations: Annotations | null = null
     #pointMeshes = new Map<string, THREE.Mesh>()
     #planeMeshes = new Map<string, THREE.Mesh>()
+    /** the zones' walls and tops, see-through in their kind's color, so a zone reads as a volume among the voxels */
+    #zoneFaces = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, side: THREE.DoubleSide, depthWrite: false }))
     #gizmo: TransformControls
     #proxy = new THREE.Object3D()
     #selected: Selectable | null = null
@@ -193,6 +195,9 @@ export class MapScene {
         this.#boxes = new FatLines(resolution, { width: 2.5, vertexColors: true })
         this.#regionLines = new FatLines(resolution, { width: 2, color: 0xffd166, dashed: false }) // theme-ok: data: region boxes use the selected annotation color
         this.root.add(this.#paths.object, this.#rawPath.object, this.#loops.object, this.#boxes.object, this.#regionLines.object, this.#labels.group, this.#annotationGroup)
+        this.#zoneFaces.renderOrder = 2
+        this.#zoneFaces.frustumCulled = false
+        this.root.add(this.#zoneFaces)
 
         this.#gizmo = new TransformControls(this.viewer.camera, this.viewer.canvas)
         this.#gizmo.setSize(0.9)
@@ -379,6 +384,15 @@ export class MapScene {
         this.#labels.begin()
         const keepPoints = new Set<string>()
         const keepPlanes = new Set<string>()
+        const faces: number[] = []
+        const faceColors: number[] = []
+        // a keep-in zone is usually walked around inside: fainter than a no-go
+        const triangle = (a: number[], b: number[], c: number[], color: THREE.Color, alpha: number) => {
+            faces.push(...a, ...b, ...c)
+            for (let k = 0; k < 3; k++) {
+                faceColors.push(color.r, color.g, color.b, alpha)
+            }
+        }
         if (annotations) {
             for (const item of annotations.boxes) {
                 const selected = this.#selected?.kind === "box" && this.#selected.id === item.id
@@ -393,6 +407,18 @@ export class MapScene {
                 const color = selected ? SELECTED : new THREE.Color(zoneColor(item.kind))
                 const top = selected && this.#dragging ? this.#proxy.position.z : item.base + item.height
                 const corners = item.polygon
+                // walls, and the top: the polygon triangulated (concave shapes too)
+                const alpha = item.kind === "keep-in" ? 0.08 : 0.22
+                for (let index = 0; index < corners.length; index++) {
+                    const [ax, ay] = corners[index]
+                    const [bx, by] = corners[(index + 1) % corners.length]
+                    triangle([ax, ay, item.base], [bx, by, item.base], [bx, by, top], color, alpha)
+                    triangle([ax, ay, item.base], [bx, by, top], [ax, ay, top], color, alpha)
+                }
+                const outline = corners.map(([x, y]) => new THREE.Vector2(x, y))
+                for (const [a, b, c] of THREE.ShapeUtils.triangulateShape(outline, [])) {
+                    triangle([corners[a][0], corners[a][1], top], [corners[b][0], corners[b][1], top], [corners[c][0], corners[c][1], top], color, alpha)
+                }
                 for (let index = 0; index < corners.length; index++) {
                     const [ax, ay] = corners[index]
                     const [bx, by] = corners[(index + 1) % corners.length]
@@ -492,6 +518,10 @@ export class MapScene {
             }
         }
         this.#boxes.commit()
+        const geometry = this.#zoneFaces.geometry
+        geometry.setAttribute("position", new THREE.Float32BufferAttribute(faces, 3))
+        geometry.setAttribute("color", new THREE.Float32BufferAttribute(faceColors, 4))
+        this.#zoneFaces.visible = faces.length > 0
         this.#labels.end()
         this.viewer.requestRender()
     }

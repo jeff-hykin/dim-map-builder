@@ -30,7 +30,7 @@ export function PolygonPanel({ context }: { context: Context }) {
             onClick={(event) => event.stopPropagation()}
             onChange={(value: number) => run(api.patch(session.id, prism.id, { [key]: value }))}
             data-prism-field={key}
-            style={{ width: 62 }}
+            style={{ width: 58, minWidth: 58, flexShrink: 0 }}
         />
     )
     return (
