@@ -152,6 +152,8 @@ export class MapScene {
     #annotations: Annotations | null = null
     #pointMeshes = new Map<string, THREE.Mesh>()
     #planeMeshes = new Map<string, THREE.Mesh>()
+    /** a node at each zone corner, top and bottom */
+    #zoneNodes = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: 7, sizeAttenuation: false, vertexColors: true, depthTest: false }))
     /** the zones' walls and tops, see-through in their kind's color, so a zone reads as a volume among the voxels */
     #zoneFaces = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, side: THREE.DoubleSide, depthWrite: false }))
     #gizmo: TransformControls
@@ -198,6 +200,9 @@ export class MapScene {
         this.#zoneFaces.renderOrder = 2
         this.#zoneFaces.frustumCulled = false
         this.root.add(this.#zoneFaces)
+        this.#zoneNodes.renderOrder = 7
+        this.#zoneNodes.frustumCulled = false
+        this.root.add(this.#zoneNodes)
 
         this.#gizmo = new TransformControls(this.viewer.camera, this.viewer.canvas)
         this.#gizmo.setSize(0.9)
@@ -384,6 +389,8 @@ export class MapScene {
         this.#labels.begin()
         const keepPoints = new Set<string>()
         const keepPlanes = new Set<string>()
+        const nodes: number[] = []
+        const nodeColors: number[] = []
         const faces: number[] = []
         const faceColors: number[] = []
         // a keep-in zone is usually walked around inside: fainter than a no-go
@@ -414,6 +421,10 @@ export class MapScene {
                     const [bx, by] = corners[(index + 1) % corners.length]
                     triangle([ax, ay, item.base], [bx, by, item.base], [bx, by, top], color, alpha)
                     triangle([ax, ay, item.base], [bx, by, top], [ax, ay, top], color, alpha)
+                }
+                for (const [x, y] of corners) {
+                    nodes.push(x, y, item.base, x, y, top)
+                    nodeColors.push(color.r, color.g, color.b, color.r, color.g, color.b)
                 }
                 const outline = corners.map(([x, y]) => new THREE.Vector2(x, y))
                 for (const [a, b, c] of THREE.ShapeUtils.triangulateShape(outline, [])) {
@@ -522,6 +533,9 @@ export class MapScene {
         geometry.setAttribute("position", new THREE.Float32BufferAttribute(faces, 3))
         geometry.setAttribute("color", new THREE.Float32BufferAttribute(faceColors, 4))
         this.#zoneFaces.visible = faces.length > 0
+        this.#zoneNodes.geometry.setAttribute("position", new THREE.Float32BufferAttribute(nodes, 3))
+        this.#zoneNodes.geometry.setAttribute("color", new THREE.Float32BufferAttribute(nodeColors, 3))
+        this.#zoneNodes.visible = nodes.length > 0
         this.#labels.end()
         this.viewer.requestRender()
     }

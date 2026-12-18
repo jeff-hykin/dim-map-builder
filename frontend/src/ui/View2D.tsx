@@ -22,6 +22,8 @@ export const FIT_2D = "map-builder:fit-2d"
 /** a window event carrying a saved view: look where it looked */
 export const APPLY_2D = "map-builder:apply-2d"
 const SELECTED_COLOR = ANNOTATION_COLORS.selected
+/** the dark ring around a zone's corner nodes, so they read on any floor */
+const NODE_RING = "#0b0f14" // theme-ok: data: drawn on the plan, the same in every theme
 
 interface Raster {
     floor: HTMLCanvasElement
@@ -412,11 +414,17 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
             const selected = selectedPrism?.id === prism.id
             const corners = dragVertex.current?.id === prism.id ? dragVertex.current.polygon : prism.polygon
             outline(corners, selected ? SELECTED_COLOR : zoneColor(prism.kind), true, `${prism.label} · ${prism.kind} · ${prism.height.toFixed(2)} m`, prism.kind === "keep-in")
-            if (selected && !minimap) {
+            // a node on every corner: drag one to move it (with the select or the zones tool)
+            if (!minimap) {
                 for (const [x, y] of corners) {
                     const [sx, sy] = toScreen(x, y)
-                    g.fillStyle = SELECTED_COLOR
-                    g.fillRect(sx - 4, sy - 4, 8, 8)
+                    g.beginPath()
+                    g.arc(sx, sy, selected ? 5 : 4, 0, Math.PI * 2)
+                    g.fillStyle = selected ? SELECTED_COLOR : zoneColor(prism.kind)
+                    g.fill()
+                    g.lineWidth = 1.5
+                    g.strokeStyle = NODE_RING
+                    g.stroke()
                 }
             }
         }
@@ -686,7 +694,25 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
                 return
             }
             const which = tool()
-            if (kind === "pan" || (which === "select" && !selectedPrism)) {
+            // a zone's node under the press (the selected zone's first; a finger gets a bigger target): drag it
+            if (kind === "tool" && (which === "select" || (which === "polygon" && !polygonTool.get().draft.length))) {
+                const reach = event.pointerType === "touch" ? 22 : 9
+                const ordered = selectedPrism ? [selectedPrism, ...prisms.filter((p) => p.id !== selectedPrism.id)] : [...prisms].reverse()
+                for (const prism of ordered) {
+                    const hit = prism.polygon.findIndex(([px, py]) => {
+                        const [sx, sy] = toScreen(px, py)
+                        return Math.hypot(sx - x, sy - y) < reach
+                    })
+                    if (hit >= 0) {
+                        dragVertex.current = { id: prism.id, index: hit, polygon: prism.polygon.map((c) => [...c] as [number, number]) }
+                        if (selectedPrism?.id !== prism.id) {
+                            scene.select({ kind: "prism", id: prism.id })
+                        }
+                        return
+                    }
+                }
+            }
+            if (kind === "pan" || which === "select") {
                 panning.current = { x, y, cx: view.current!.cx, cy: view.current!.cy }
             }
             if (kind !== "tool") {
@@ -698,18 +724,6 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
             } else if (["erase", "brush", "line", "straighten", "fill_floor"].includes(which)) {
                 stroke.current = { tool: which, path: [at] }
                 requestPaint()
-            } else if (which === "select" && selectedPrism) {
-                // grab a corner of the selected polygon (a finger gets a bigger target), else pan
-                const reach = event.pointerType === "touch" ? 22 : 9
-                const hit = selectedPrism.polygon.findIndex(([px, py]) => {
-                    const [sx, sy] = toScreen(px, py)
-                    return Math.hypot(sx - x, sy - y) < reach
-                })
-                if (hit >= 0) {
-                    dragVertex.current = { id: selectedPrism.id, index: hit, polygon: selectedPrism.polygon.map((c) => [...c] as [number, number]) }
-                } else {
-                    panning.current = { x, y, cx: view.current!.cx, cy: view.current!.cy }
-                }
             }
         }
         const move = (event: PointerEvent) => {
