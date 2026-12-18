@@ -17,6 +17,20 @@
 .plan-view canvas, .minimap-view canvas { position: absolute; inset: 0; }
 .minimap-view { inset: 10px; border-radius: var(--dimos-desktop--effect--radius-lg); border: 1px solid var(--dimos-desktop--line--normal); }
 
+/* Match TopBar's phone layout. Let the picker claim its width before the actions wrap,
+   and ellipsize the filename after the chevron instead of clipping both ends. */
+@media (max-width: 700px) {
+    .dr-shell .dr-topbar { padding: 3px 6px; row-gap: 4px; }
+    .dr-topbar .dr-topbar-left { flex-basis: auto; overflow: visible; }
+    .dr-topbar-left [data-action="open"] { display: block; min-width: 12em; text-align: start; }
+    .dr-topbar-left [data-action="open"] .dr-icon { vertical-align: middle; margin-inline-end: 5px; }
+
+    /* Tighten spacing before wrapping, keeping the icon buttons at their usual size. */
+    .dr-topbar .dr-topbar-right { flex: auto; flex-wrap: wrap; gap: clamp(3px, 5vw - 13px, 8px); }
+    .dr-topbar-right .dr-btn:not(.dr-btn--icon) { padding: 2px clamp(2px, 8vw - 24px, 10px); gap: 2px; }
+    .dr-topbar .dr-topbar-right .dr-btn [data-upload-count] { padding: 0 3px; }
+}
+
 /* a recording dragged over the page */
 .drop-overlay {
     position: fixed;
