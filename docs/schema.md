@@ -23,7 +23,7 @@ streams of versions before map names are left exactly as they were, so a recordi
 | Stream / channel (`.db`: memory2, codec `lcm`; `.mcap`: encoding `lcm`, metadata `lcm_type`) | dimos type | Content |
 | --- | --- | --- |
 | `<map>/cloud` | `sensor_msgs.PointCloud2` | The edited map as one cloud, `frame_id: "map/<name>"`: what dimos's relocalization loads as its premap. Generate writes it first (in the recording's world frame); Save replaces it with the edited map |
-| `<map>/voxels` | `sensor_msgs.PointCloud2` | The edited voxel map (cleanup, erase, draw, straightened walls applied): one point per voxel (center), `x`,`y`,`z` float32, `frame_id: "map/<name>"` |
+| `<map>/voxels` | `sensor_msgs.PointCloud2` | The edited voxel map (cleanup, erase, draw, straightened walls applied): one point per voxel (center), `x`,`y`,`z` float32, plus `rgb` (PCL's packed float32, bits `0x00RRGGBB`; a voxel no camera saw is gray 128) when the map has camera colors, `frame_id: "map/<name>"` |
 | `<map>/path` | `nav_msgs.Path` | The loop-closed sensor path, `frame_id: "map/<name>"` |
 | `<map>/annotations` | `std_msgs.String` | JSON, below |
 | `<map>/views` | `std_msgs.String` | JSON: the saved 2D views (the "2D maps"), the same list as `annotations.views` |
@@ -32,7 +32,7 @@ streams of versions before map names are left exactly as they were, so a recordi
 | `<map>/named_locations` | `visualization_msgs.InteractiveMarkerUpdate` | The whole list of places by name, in the map's coordinates: what dimos's relocalization seeds a premap's locations from, and where the editor reads an existing map's places back from. The recording's own `/named_locations` (as the robot recorded it) only ever seeds a map that has no save of its own, so a recording can drop that stream without a saved map losing its places |
 
 Every edit kind lands in these: the voxel edits (cleanup, erase, draw, straightened walls) in `<map>/voxels`; the map
-transform, boxes, planes, points, polygons, floors, named points, areas, saved views and the slice in
+transform, boxes, planes, points, zones, floors, named points, saved views and the slice in
 `<map>/annotations` (views and slice also in their own streams). The local floor model isn't saved: it's recomputed
 from `<map>/voxels`. Only the undo history stays in the working session.
 
@@ -55,8 +55,7 @@ Each stream holds one message, stamped with the save time. Read them with dimos 
         points: { id, label, position: [x, y, z], source }[]
         floors: { index, name, z }[]                       // z = the floor's height in "map"
         planPoints: { id, floor, name, position: [x, y] }[]    // named spots on a floor plan
-        areas: { id, floor, name, kind, polygon: [[x, y], ...] }[]  // kind "no-go" = navigation must avoid it; "zone", "slow", or free text
-        prisms: { id, label, floor, polygon: [[x, y], ...], base, height, source }[]  // a polygon standing from z = base up by height
+        prisms: { id, label, floor, kind, polygon: [[x, y], ...], base, height, source }[]  // a zone: z from base to base + height over the polygon; kind "no-go" (navigation stays out) or "keep-in" (navigation stays inside)
         views: { id, name, floor, follow, zMin, zMax, center: [x, y] | null, pixelsPerMeter | null }[]
             // a 2D map: storey `floor` sliced from zMin to zMax (over the local floor when follow, else absolute z)
         slice: { zMin, zMax, yaw, xMin, xMax, yMin, yMax } | null
@@ -68,9 +67,13 @@ Each stream holds one message, stamped with the save time. Read them with dimos 
 }
 ```
 
-All coordinates are meters in `map`. A navigation blueprint wanting the no-go zones reads the annotations JSON,
-takes `areas` with `kind == "no-go"` for the floor it's on, and rasterizes those polygons into its costmap (the
-`OccupancyGrid` of that floor shares the frame).
+All coordinates are meters in `map`. A zone is drawn from the top: its `base` is the lowest floor inside its polygon
+and its top (`base + height`) the height asked for over the highest, so a ramp or a step under it is inside it whole
+(moving its corners refits it). A navigation blueprint wanting the zones reads the annotations JSON and takes `prisms`
+by `kind` for the floor it's on: a point is in a zone when (x, y) is inside the polygon and base ≤ z ≤ base + height;
+`no-go` zones are rasterized into its costmap as obstacles, `keep-in` ones bound where it may go (the `OccupancyGrid` of
+that floor shares the frame). Sessions and saves before zones held 2D `areas` ({ id, floor, name, kind, polygon }):
+they are read in as zones of the same kind spanning the floor inside them plus 2 m, and never written again.
 
 ## Re-opening
 
@@ -105,7 +108,8 @@ than the odometry's parent) runs on a temporary db in the app's data folder, del
 | `raw_april_tags` | `geometry_msgs.PoseStamped` | Step 1: every marker glimpse (AprilTag or ArUco, whichever dictionary step 1 ran with): the tag's pose in the camera's optical frame (`frame_id`), at the image's time. `.db` row tags (and pose columns = the same pose, as dimos's `add_april.py` writes): `marker_id`, `sharpness`, `reproj_px`, `tag_px`, `distance_m`, `view_angle_deg`, `lin_speed`, `ang_speed` (the camera's speed from tf; -1 unknown). `.mcap`: the same JSON object per message on `raw_april_tags/tags` (`std_msgs.String`) |
 | `april_tags` | `geometry_msgs.PoseStamped` | Step 1: the glimpses that pass the quality gates, grouped per marker visit (a gap of more than 5 s starts a new one), each group reduced to one Huber-refined medoid pose; tags `marker_id`, `n_observations` |
 | `tf` (`.db`) / `/map/tf` (`.mcap`) | `tf2_msgs.TFMessage` | Step 2: the drift correction as one edge, grandparent → parent (e.g. `world → odom`), at 10 Hz over the whole recording and at every keyframe, one transform per message (rows tagged `child_frame`). In a `.db` every transform of that edge already there is dropped from the tf streams (a message left empty is deleted), the way dtk's `db_tf_*` tools edit tf. In an `.mcap` every edge the Map Editor writes is on the one channel of `/map/tf` (encoded like the recording's tf, cdr or lcm), with metadata `map_builder_edge: "<parent>><child>,..."`; writing an edge rewrites that channel with the other edges carried over. Readers here take those edges from it instead of the recording's own tf. Foxglove reads it (it merges every tf topic); dimos's `StreamTF` and the Recordings app read only `tf`/`tf_static`, so they don't see it |
-| `<map>/cloud` | `sensor_msgs.PointCloud2` | Step 3: the global map (through the corrected tf, ray traced, decimated, stray points removed), one message at the recording's start, in the world frame; Save writes the edited map there again (frame `map/<name>`). dimos relocalization finds a recording's maps by this stream and loads one as its premap, falling back to the flat `map_cloud` for a recording with no named map. Also written beside the recording as `<recording>_map_cloud.pc2.lcm` (that one LCM-encoded PointCloud2) |
+| `<map>/cloud` | `sensor_msgs.PointCloud2` | Step 3: the global map (through the corrected tf, ray traced, decimated, stray points removed), one message at the recording's start, in the world frame, with PCL's packed `rgb` field when camera colors ran (each point the color of its nearest colored voxel; none near: gray 128); Save writes the edited map there again (frame `map/<name>`). dimos relocalization finds a recording's maps by this stream and loads one as its premap, falling back to the flat `map_cloud` for a recording with no named map. Also written beside the recording as `<recording>_map_cloud.pc2.lcm` (that one LCM-encoded PointCloud2) |
+| (camera colors) | | After loop closure: every Nth frame of the color camera, placed by tf through the corrected edge at its time, projected onto the map's voxels (CameraInfo's intrinsics and distortion) with a depth buffer per frame (each voxel splatted at its size on screen; a voxel more than 1.5 voxels behind the nearest surface on its pixel takes nothing from that frame), each voxel's color the average over the frames that saw it. Written into `<map>/cloud` (above) and, on Save, `<map>/voxels`; the run is recorded in `<map>/pipeline` (`colors`: options, camera stream and frame, frames used and skipped, voxels colored, the corrected tf's time) |
 | `<map>/pipeline` | `std_msgs.String` | JSON: what each step last ran with, when, and what it found (so a later step knows whether it needs an earlier one, and the dialog shows it). Per map name, so two maps of one space each remember their own generation; the flat `map/pipeline` of versions before map names is still read when the map has none |
 
 ## GSC premap (step 4)

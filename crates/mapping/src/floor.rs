@@ -203,10 +203,54 @@ impl FloorModel {
         (weights > 1e-6).then(|| sum / weights)
     }
 
+    /// The lowest and highest floor of storey `index` inside a polygon (its corners, its edges and every cell center
+    /// inside it): what a prism drawn from the top down must span to hold a ramp or a step whole. None where no floor
+    /// is known.
+    pub fn range_in_polygon(&self, index: usize, polygon: &[[f32; 2]]) -> Option<(f32, f32)> {
+        let mut samples: Vec<[f32; 2]> = Vec::new();
+        for (k, a) in polygon.iter().enumerate() {
+            let b = polygon[(k + 1) % polygon.len()];
+            let steps = ((b[0] - a[0]).hypot(b[1] - a[1]) / (self.cell / 2.0)).ceil().max(1.0) as usize;
+            samples.extend((0..steps).map(|s| {
+                let t = s as f32 / steps as f32;
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+            }));
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in polygon {
+            (x0, y0, x1, y1) = (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1]));
+        }
+        let column = |x: f32| ((x - self.origin[0]) / self.cell).floor() as i64;
+        let row = |y: f32| ((y - self.origin[1]) / self.cell).floor() as i64;
+        for c in column(x0)..=column(x1) {
+            for r in row(y0)..=row(y1) {
+                let center = [self.origin[0] + (c as f32 + 0.5) * self.cell, self.origin[1] + (r as f32 + 0.5) * self.cell];
+                if inside_polygon(center, polygon) {
+                    samples.push(center);
+                }
+            }
+        }
+        let heights: Vec<f32> = samples.iter().filter_map(|p| self.height_at(index, p[0], p[1])).collect();
+        let low = heights.iter().copied().reduce(f32::min)?;
+        Some((low, heights.iter().copied().fold(low, f32::max)))
+    }
+
     /// The floor under a point: the highest storey floor at (x, y) that is at most `tolerance` above z.
     pub fn local(&self, p: [f32; 3], tolerance: f32) -> Option<(usize, f32)> {
         (0..self.storeys.len()).filter_map(|index| self.height_at(index, p[0], p[1]).map(|h| (index, h))).filter(|(_, h)| *h <= p[2] + tolerance).max_by(|a, b| a.1.total_cmp(&b.1))
     }
+}
+
+/// Whether a point is inside a polygon (even-odd rule).
+pub fn inside_polygon(p: [f32; 2], polygon: &[[f32; 2]]) -> bool {
+    let mut inside = false;
+    for (k, a) in polygon.iter().enumerate() {
+        let b = polygon[(k + 1) % polygon.len()];
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 #[cfg(test)]

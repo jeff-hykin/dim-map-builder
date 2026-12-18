@@ -510,7 +510,7 @@ impl App {
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow::anyhow!(Cancelled));
             }
-            app.install_map(&session_id, result, options, notes, started)
+            app.install_map(&session_id, result, None, options, notes, started)
         })
     }
 
@@ -533,7 +533,7 @@ impl App {
                 return Err(anyhow::anyhow!(Cancelled));
             }
             let options = BuildOptions { cloud_stream: stream.clone(), world_frame: result.world_frame.clone(), voxel_size: result.voxel_size, ..Default::default() };
-            app.install_map(&session_id, result, options, vec![format!("the map is {stream}'s newest message, not generated")], started)
+            app.install_map(&session_id, result, None, options, vec![format!("the map is {stream}'s newest message, not generated")], started)
         })
     }
 

@@ -1,4 +1,4 @@
-// The 2D view: a top-down slice of the current voxels with the named points and areas, the polygon annotations, and
+// The 2D view: a top-down slice of the current voxels with the named points, the zones (no-go / keep-in polygons), and
 // the paint tools' strokes. As the main view it pans (right/middle drag, two fingers, or a left drag / one finger with
 // nothing picked) and zooms (wheel, pinch); a left drag or one finger uses the picked tool. Its camera is kept with
 // the session; as the minimap it frames the map, shows where the 3D camera is and what it sees, and a click or drag
@@ -9,14 +9,12 @@ import { Store, useStore } from "../core/store.ts"
 import { columnFloors, computeSlice, floorAt, floorHeightImage, PLAN_STYLE, setPlanTheme, sliceLayers, type FloorModel } from "../core/slice.ts"
 import { Card, Hud, Text, useTheme } from "dimos-react"
 import { gradientCss } from "dimos-react/three"
-import { ANNOTATION_COLORS } from "../core/colors.ts"
+import { ANNOTATION_COLORS, zoneColor } from "../core/colors.ts"
 import type { Context, View2d } from "./context.ts"
 import { modifyTool, planTool, polygonTool } from "./tools.ts"
 import { PlanMenu, type PlanMenuAt } from "./PlanMenu.tsx"
 import { classifyPress, DoubleTap, pinchView, type PressKind, Touches, zoomAt } from "../core/gestures.ts"
 
-const AREA_COLORS: Record<string, string> = { "no-go": ANNOTATION_COLORS.removal, zone: ANNOTATION_COLORS.agent, slow: ANNOTATION_COLORS.selected }
-const PRISM_COLOR = ANNOTATION_COLORS.user
 const NO_MAP = new Store({ revision: 0 })
 const NO_SLICE = new Store<{ slice: Slice | null }>({ slice: null })
 /** a window event: frame the 2D view on the map again */
@@ -88,7 +86,6 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
     const minimap = kind === "minimap"
     const host = useRef<HTMLDivElement>(null)
     const canvas = useRef<HTMLCanvasElement>(null)
-    const plans = useStore(planTool)
     const polygon = useStore(polygonTool)
     const mapRevision = useStore(scene?.mapRevision ?? NO_MAP).revision
     const [cameraTick, setCameraTick] = useState(0)
@@ -411,14 +408,10 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
                 pending.push(() => label(text, sx - g.measureText(text).width / 2, sy, color))
             }
         }
-        for (const area of session.annotations.areas.filter((a) => a.floor === storey)) {
-            const color = AREA_COLORS[area.kind] ?? ANNOTATION_COLORS.user
-            outline(area.polygon, color, true, `${area.name}${area.kind === "no-go" ? " ⛔" : ""}`)
-        }
         for (const prism of prisms) {
             const selected = selectedPrism?.id === prism.id
             const corners = dragVertex.current?.id === prism.id ? dragVertex.current.polygon : prism.polygon
-            outline(corners, selected ? SELECTED_COLOR : prism.source === "agent" ? ANNOTATION_COLORS.agent : PRISM_COLOR, true, `${prism.label} · ${prism.height.toFixed(2)} m`)
+            outline(corners, selected ? SELECTED_COLOR : zoneColor(prism.kind), true, `${prism.label} · ${prism.kind} · ${prism.height.toFixed(2)} m`, prism.kind === "keep-in")
             if (selected && !minimap) {
                 for (const [x, y] of corners) {
                     const [sx, sy] = toScreen(x, y)
@@ -427,11 +420,8 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
                 }
             }
         }
-        const drafts: [string, [number, number][], [number, number] | null][] = [
-            [AREA_COLORS[plans.kind] ?? ANNOTATION_COLORS.user, plans.draft, plans.hover],
-            [PRISM_COLOR, polygon.draft, polygon.hover],
-        ]
-        for (const [color, draft, hover] of drafts) {
+        {
+            const [color, draft, hover] = [zoneColor(polygon.kind), polygon.draft, polygon.hover]
             if (draft.length) {
                 outline(hover ? [...draft, hover] : draft, color, false, undefined, true)
                 for (const [x, y] of draft) {
@@ -610,28 +600,21 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
             }
             const picked = current().ui.tool
             if (picked === "places") {
-                return `plan-${planTool.get().tool}`
+                return "plan-point"
             }
             return ["erase", "brush", "line", "straighten", "fill_floor", "polygon"].includes(picked) ? picked : "select"
         }
-        const finishPolygon = (draftOf: "plan" | "prism") => {
-            if (draftOf === "plan") {
-                const state = planTool.get()
-                if (state.draft.length >= 3) {
-                    run(api.add(session.id, { type: "area", floor: storey, name: state.name.trim() || (state.kind === "no-go" ? "No-go" : "Area"), kind: state.kind, polygon: state.draft }), "Area added (⌘Z to undo)")
-                }
-                planTool.update({ draft: [] })
-            } else {
-                const state = polygonTool.get()
-                if (state.draft.length >= 3) {
-                    run(api.add(session.id, { type: "prism", floor: storey, label: state.label.trim() || "area", polygon: state.draft, height: state.height }), "Polygon added (⌘Z to undo)").then((created) => {
-                        if (created) {
-                            current().refresh().then(() => scene.select({ kind: "prism", id: created.id }))
-                        }
-                    })
-                }
-                polygonTool.update({ draft: [], hover: null })
+        const finishPolygon = () => {
+            const state = polygonTool.get()
+            if (state.draft.length >= 3) {
+                const label = state.label.trim() || (state.kind === "keep-in" ? "Keep in" : "No-go")
+                run(api.add(session.id, { type: "prism", floor: storey, label, kind: state.kind, polygon: state.draft, height: state.height }), "Zone added (⌘Z to undo)").then((created) => {
+                    if (created) {
+                        current().refresh().then(() => scene.select({ kind: "prism", id: created.id }))
+                    }
+                })
             }
+            polygonTool.update({ draft: [], hover: null })
         }
         const sendStroke = async (done: { tool: string; path: [number, number][] }) => {
             const state = modifyTool.get()
@@ -784,9 +767,7 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
                 requestPaint()
                 persist()
             } else if (pressed || (primary.current === null && event.pointerType === "mouse")) {
-                if (planTool.get().tool === "area" && current().ui.tool === "places") {
-                    planTool.update({ hover: at })
-                } else if (current().ui.tool === "polygon") {
+                if (current().ui.tool === "polygon") {
                     polygonTool.update({ hover: at })
                 }
             }
@@ -846,15 +827,13 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
             }
             const at = toWorld(x, y)
             const which = tool()
-            if (which === "plan-area") {
-                planTool.update({ draft: [...planTool.get().draft, at] })
-            } else if (which === "polygon") {
+            if (which === "polygon") {
                 polygonTool.update({ draft: [...polygonTool.get().draft, at] })
             } else if (which === "select") {
                 const hit = [...prisms].reverse().find((p) => inside(p.polygon, at[0], at[1]))
                 scene.select(hit ? { kind: "prism", id: hit.id } : null)
             }
-            // a finger's double tap closes a polygon / area, as a double-click does
+            // a finger's double tap closes a polygon, as a double-click does
             if (event.pointerType !== "mouse" && doubleTap.tap([x, y], event.timeStamp)) {
                 finishDraft()
             }
@@ -883,38 +862,28 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
             if (minimap || (event.target as HTMLElement).closest?.("input, textarea, select")) {
                 return
             }
-            const plan = planTool.get()
             const poly = polygonTool.get()
             if (event.key === "Enter" && current().ui.tool === "polygon") {
-                finishPolygon("prism")
-            } else if (event.key === "Enter" && plan.tool === "area" && current().ui.tool === "places") {
-                finishPolygon("plan")
-            } else if (event.key === "Escape" && (plan.draft.length || poly.draft.length || stroke.current)) {
+                finishPolygon()
+            } else if (event.key === "Escape" && (poly.draft.length || stroke.current)) {
                 // a drawing in progress is cancelled first; the next Esc puts the tool down (App)
                 event.stopPropagation()
-                planTool.update({ draft: [] })
                 polygonTool.update({ draft: [], hover: null })
                 stroke.current = null
                 redraw((n) => n + 1)
-            } else if (event.key === "Backspace" && (plan.draft.length || poly.draft.length)) {
+            } else if (event.key === "Backspace" && poly.draft.length) {
                 event.stopPropagation()
-                if (poly.draft.length) {
-                    polygonTool.update({ draft: poly.draft.slice(0, -1) })
-                } else {
-                    planTool.update({ draft: plan.draft.slice(0, -1) })
-                }
+                polygonTool.update({ draft: poly.draft.slice(0, -1) })
             }
         }
         const finishDraft = () => {
             if (current().ui.tool === "polygon") {
-                finishPolygon("prism")
-            } else if (planTool.get().tool === "area" && current().ui.tool === "places") {
-                finishPolygon("plan")
+                finishPolygon()
             }
         }
         // a double tap is handled above; the dblclick a browser may send after it isn't a second one
         const double = () => lastPointer.current === "mouse" && finishDraft()
-        // right-click on a named point or an area on this storey: rename or delete it there
+        // right-click on a named point or a zone on this storey: rename or delete it there
         const menu = (event: MouseEvent) => {
             event.preventDefault()
             const [x, y] = local(event)
@@ -937,9 +906,9 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
                 return
             }
             const at = toWorld(x, y)
-            const area = [...annotations.areas].reverse().find((a) => a.floor === storey && inside(a.polygon, at[0], at[1]))
-            if (area) {
-                setPlanMenu({ x: event.clientX, y: event.clientY, id: area.id, name: area.name, kind: "area" })
+            const zone = [...(annotations.prisms ?? [])].reverse().find((p) => p.floor === storey && inside(p.polygon, at[0], at[1]))
+            if (zone) {
+                setPlanMenu({ x: event.clientX, y: event.clientY, id: zone.id, name: zone.label, kind: "zone" })
             }
         }
         element.addEventListener("pointerdown", down)

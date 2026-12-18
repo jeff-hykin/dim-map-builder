@@ -35,7 +35,9 @@ the user's camera sees now), `"all"`, a box, or the page's form `{ kind: "all" |
 | `POST api/sessions/{id}/generate/odometry` | step 0, dimSLAM (a job): odometry from the lidar + IMU of a recording that has none, written into it (`GET .../generate` `odometry.needed` says when it's offered); the other steps take `estimateOdometry: true` to run it first |
 | `POST api/sessions/{id}/generate/tags` | step 1, fiducial markers from images (a job): `{ raw, grouped, cameraStream, markerLength, dictionary, exclude, gates, grouping, ... }`; `dictionary` is an OpenCV name, an AprilTag family (`DICT_APRILTAG_36h11`, the default, `_36h10`, `_25h9`, `_16h5`) or an ArUco dictionary (`DICT_4X4_50` .. `DICT_7X7_1000`, `DICT_ARUCO_ORIGINAL`, `DICT_ARUCO_MIP_36h12`) |
 | `POST api/sessions/{id}/generate/tf` | step 2, the corrected tf (a job; runs step 1 first when it needs tags the recording lacks): `{ cloudStream, sensorFrame, grandparent, useTags, excludeTags, quality: "fast" \| "high", stitch, tags }` |
-| `POST api/sessions/{id}/generate/global-map` | step 3, the global map (a job; runs step 2 first when the recording has no correction): `{ useCorrectedTf, build, decimation, rrd, tf, tags }` |
+| `POST api/sessions/{id}/generate/global-map` | step 3, the global map (a job; runs step 2 first when the recording has no correction): `{ useCorrectedTf, build, decimation, rrd, tf, tags, colors }` (`colors`: the camera colors step's options, run on the new map before it's written) |
+| `POST api/sessions/{id}/generate/colors` | camera colors (a job), after loop closure: the color camera's frames projected onto the map's voxels through the corrected tf with a depth test, averaged per voxel; the global map is rewritten with them; runs step 3 (and step 2) first when the map isn't the global map through the current corrected tf: `{ cameraStream, cameraInfoStream, every, maxRange, minRange, global }` |
+| `GET api/sessions/{id}/colors.bin` | RGBA per voxel of `points.bin` (alpha 0: no camera saw it); empty when the map has no camera colors |
 | `POST api/sessions/{id}/generate/premap` | step 4, a GSC premap (a job; runs step 2 first when the recording has no correction): GSC's keyframes over a lidar + odometry at their solved poses, their pose graph (odometry and loop edges with covariances), GSC's Scan Context per keyframe and the AprilTags placed as landmarks, written under the map's name (see [schema.md](schema.md), GSC premap): `{ cloudStream, odometryStream, keyframeDistanceM, keyframeRotationDeg, aggregatePoints, voxelM, dropReseenPoints, scanContext: { rings, sectors, maxRangeM, lidarHeightM, scanReachShare, topK, matchThreshold }, landmarkPrefix, tagPositionSdM, tagRotationSdRad, tf }` |
 | `POST api/sessions/{id}/generate/recorded-map` | skip Generate: the newest message of the recording's own `global_map` cloud (session `recordedMap`) becomes the map (a job; nothing written into the recording): `{ stream, voxelSize }` |
 | `POST api/sessions/{id}/op` | `{ op, region, params, preview }`: floating, outliers, floor, walls, keepWalls, cropOutside, deleteInside, cropHeight |
@@ -45,13 +47,13 @@ the user's camera sees now), `"all"`, a box, or the page's form `{ kind: "all" |
 | `PUT api/sessions/{id}/slice` | the slicer's view (or `null`) |
 | `GET api/sessions/{id}/alignment` | `{ yaw }` that lines the walls up with x and y |
 | `POST api/sessions/{id}/modify` | `{ tool: "erase" \| "draw" \| "straighten" \| "fill_floor", floor, ... }` |
-| `GET` / `POST api/sessions/{id}/annotations` | list / add (`type`: box, plane, point, planPoint, area, prism, view) |
+| `GET` / `POST api/sessions/{id}/annotations` | list / add (`type`: box, plane, point, planPoint, prism, view; `prism` is a zone `{ floor, label, kind: "no-go" \| "keep-in", polygon, height, base? }` standing from the lowest floor inside it to `height` over the highest; `area` makes one too) |
 | `PATCH` / `DELETE api/sessions/{id}/annotations/{annotation}` | change / remove |
 | `POST api/sessions/{id}/fit-box` | `{ box, label?, add? }`: the tightest box around what's in a rough box |
 | `POST api/sessions/{id}/query` | `{ region, limit }`: voxel counts, bounds, surfaces, a sample |
 | `POST api/sessions/{id}/find-objects` | `{ region, minVoxels, maxHeight }`: furniture-like clusters with boxes |
 | `POST api/sessions/{id}/plans` | `{ multiFloor, levels? }`: 2D floor plans |
-| `GET api/sessions/{id}/plans/{floor}` | a plan (JSON + image, origin, resolution, its points and areas); `{floor}.png` is the bare image |
+| `GET api/sessions/{id}/plans/{floor}` | a plan (JSON + image, origin, resolution, its points and zones); `{floor}.png` is the bare image |
 | `POST api/sessions/{id}/undo` · `redo` | anyone's last edit |
 | `POST api/sessions/{id}/save` | write the map into the recording (a job) |
 | `POST api/sessions/{id}/upload` | `{ saveFirst = true }`: queue the recording in Desktop's upload queue (after a save when there are unsaved edits) |

@@ -192,6 +192,9 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     /** step 0 (dimSLAM) checked; null = the default (checked when the recording needs it) */
     const [includeOdometry, setIncludeOdometry] = useState<boolean | null>(null)
     const [includeGlobal, setIncludeGlobal] = useState(true)
+    const [colorOptions, setColorOptions] = useState<Options | null>(null)
+    /** camera colors: checked by default when the recording has a color camera (null = that default) */
+    const [includeColors, setIncludeColors] = useState<boolean | null>(null)
     const [premapOptions, setPremapOptions] = useState<Options | null>(null)
     /** step 4, the GSC premap: opt-in; after the map when both are checked */
     const [includePremap, setIncludePremap] = useState(false)
@@ -224,6 +227,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
         }
         setGlobalOptions(global)
         setPremapOptions(tidy({ ...fresh.premap.defaults, ...(fresh.premap.record?.options ?? {}) }))
+        setColorOptions(tidy({ ...fresh.colors.defaults, ...(fresh.colors.record?.options ?? {}) }))
     }
     const load = () =>
         session &&
@@ -259,11 +263,12 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
         return null
     }
     const built = session.stage === "map"
-    const ready = status && tagOptions && tfOptions && globalOptions && premapOptions
+    const ready = status && tagOptions && tfOptions && globalOptions && premapOptions && colorOptions
     const setTags = (patch: Options) => setTagOptions({ ...tagOptions, ...patch })
     const setTf = (patch: Options) => setTfOptions({ ...tfOptions, ...patch })
     const setGlobal = (patch: Options) => setGlobalOptions({ ...globalOptions, ...patch })
     const setPremap = (patch: Options) => setPremapOptions({ ...premapOptions, ...patch })
+    const setColors = (patch: Options) => setColorOptions({ ...colorOptions, ...patch })
     const group = (set: (patch: Options) => void, current: Options | null, key: string) => (patch: Options) => set({ [key]: { ...(current?.[key] ?? {}), ...patch } })
 
     const cloud = clouds.find((c) => c.stream === tfOptions?.cloudStream)
@@ -280,6 +285,8 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     const withTf = globalOptions ? !!globalOptions.useCorrectedTf : true
     // the premap is placed by the corrected tf: without it there's nothing to place it with
     const withPremap = includePremap && withTf
+    // camera colors are projected after loop closure: through the corrected tf only
+    const withColors = (includeColors ?? !!status?.colors.camera) && withTf && !!status?.colors.camera
     // nothing can be corrected before dimSLAM places the scans; fiducials only feed the correction
     const includeOdometryStep = (included: boolean) => {
         setIncludeOdometry(included)
@@ -317,15 +324,18 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
             return
         }
         setConfirming(null)
-        run(api.generateGlobal(session.id, { ...globalOptions, useCorrectedTf: withTf, tf: tfRequest(), tags: tagOptions, premap: withPremap ? premapOptions : null, estimateOdometry: withOdometry }))
+        run(api.generateGlobal(session.id, { ...globalOptions, useCorrectedTf: withTf, tf: tfRequest(), tags: tagOptions, premap: withPremap ? premapOptions : null, colors: withColors ? colorOptions : null, estimateOdometry: withOdometry }))
     }
+    const runColors = () => run(api.generateColors(session.id, { ...colorOptions, global: { ...globalOptions, useCorrectedTf: true, tf: tfRequest(), tags: tagOptions } }))
     const runPremap = () => run(api.generatePremap(session.id, { ...premapOptions, tf: tfRequest() }))
     // Generate: the last checked step, which runs the checked ones before it first (the global map runs the premap
     // after it)
-    const nothingChecked = !includeGlobal && !withPremap && !withTf && !withTags && !withOdometry
+    const nothingChecked = !includeGlobal && !withColors && !withPremap && !withTf && !withTags && !withOdometry
     const generate = () => {
         if (includeGlobal) {
             runGlobal()
+        } else if (withColors) {
+            runColors()
         } else if (withPremap) {
             runPremap()
         } else if (withTf) {
@@ -347,7 +357,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     }
     const stepsShown = stepsWanted
     const a = session.annotations
-    const annotationCount = a.boxes.length + a.planes.length + a.points.length + (a.namedLocations?.length ?? 0) + a.areas.length + (a.prisms?.length ?? 0)
+    const annotationCount = a.boxes.length + a.planes.length + a.points.length + (a.namedLocations?.length ?? 0) + (a.prisms?.length ?? 0)
 
     const odometry = status?.odometry
     const odometryStatus = odometry?.record
@@ -364,6 +374,13 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
             {status.tf.stale ? <> <Badge tone="warn">the tags changed since</Badge></> : null}
         </>
         : "not in the recording yet"
+    const colors = status?.colors
+    const colorsStatus = colors?.record
+        ? <>
+            {`${colors.record.report.colored.toLocaleString()} of ${colors.record.report.voxels.toLocaleString()} voxels colored by ${colors.record.report.frames.toLocaleString()} frames of ${colors.record.report.cameraStream} · ${when(colors.record.at)}`}
+            {colors.stale ? <> <Badge tone="warn">the tf changed since</Badge></> : null}
+        </>
+        : colors?.camera ? "not colored yet" : "no color camera with CameraInfo in the recording"
     const premap = status?.premap
     const premapStatus = premap?.present && premap.record
         ? <>
@@ -584,6 +601,18 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                                     <Checkbox value={globalOptions.build.loopClosure} onChange={(loopClosure: boolean) => setGlobal({ build: { ...globalOptions.build, loopClosure } })} label="without the corrected tf: close loops while building (the classic Generate)" />
                                 )}
                             </Panel>
+                        </StepCard>
+
+                        <StepCard step="colors" title="Camera colors" included={withColors} onInclude={(included: boolean) => {
+                            setIncludeColors(included)
+                            if (included) {
+                                includeTf(true)
+                            }
+                        }} includeDisabled={!status.colors.camera} status={colorsStatus} running={running} disabled={!status.colors.camera} run={runColors}>
+                            <Text small muted>
+                                Every Nth frame of the color camera projected onto the map's voxels, after loop closure (each frame placed through the corrected tf); a voxel behind a nearer surface takes nothing from that frame, and each voxel's color is the average of the frames that saw it. The global map is written with them, and the 3D view shows them under Clean up → colors → camera colors.
+                            </Text>
+                            <Fields group={colorOptions} onChange={setColors} only={["cameraStream", "every", "maxRange"]} />
                         </StepCard>
 
                         <StepCard step="premap" title="GSC premap (to relocalize on)" included={withPremap} onInclude={(included: boolean) => {

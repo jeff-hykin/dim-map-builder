@@ -1,5 +1,5 @@
 // The Map Editor page: a map viewer, [ 3D | Split | 2D ], with two orbs over it: Generate (the build settings, the only
-// step needed first) and Edit (a palette of tools: erase, draw, straighten walls, fill floor holes, polygons, named points and areas,
+// step needed first) and Edit (a palette of tools: erase, draw, straighten walls, fill floor holes, zones (no-go / keep-in polygons), named points,
 // 3D boxes, cleanup, saved 2D views), used in any order. All state lives server-side (the session), so a refresh comes
 // back to the same recording, view, tool, map, edits, cameras and selection; running jobs keep running and the page
 // reattaches to their progress.
@@ -202,8 +202,8 @@ export function App() {
         }
         setSession(fresh)
         if (withMap) {
-            const [points, paths, model] = await Promise.all([api.points(fresh.id), api.paths(fresh.id), api.floor(fresh.id).catch(() => null)])
-            scene.setMap(points, fresh.voxelSize ?? 0.05)
+            const [points, colors, paths, model] = await Promise.all([api.points(fresh.id), api.colors(fresh.id), api.paths(fresh.id), api.floor(fresh.id).catch(() => null)])
+            scene.setMap(points, fresh.voxelSize ?? 0.05, colors)
             scene.setPaths(paths)
             scene.setRaw(null, null)
             if (model) {

@@ -1,15 +1,10 @@
 // The 2D view's tool state, shared by the panels that pick a tool and the view that uses it.
 import { Store } from "../core/store.ts"
 
-export type PlanTool = "point" | "area"
+/** the named point being placed in 2D */
+export const planTool = new Store<{ name: string }>({ name: "" })
 
-export const planTool = new Store<{ tool: PlanTool; draft: [number, number][]; name: string; kind: string; hover: [number, number] | null }>({
-    tool: "point",
-    draft: [],
-    name: "",
-    kind: "no-go",
-    hover: null,
-})
+export type ZoneKind = "no-go" | "keep-in"
 
 export const modifyTool = new Store<{
     /** erase brush radius, m */
@@ -29,10 +24,11 @@ export const modifyTool = new Store<{
     busy: boolean
 }>({ thickness: null, fillRadius: 0.5, radius: 0.3, fullColumn: false, width: 0.1, height: 1.0, band: 0.4, busy: false })
 
-/** a polygon being drawn in 2D (it becomes a prism annotation) */
-export const polygonTool = new Store<{ draft: [number, number][]; hover: [number, number] | null; label: string; height: number }>({
+/** a zone being drawn in 2D (it becomes a prism annotation): height is over the highest floor inside it */
+export const polygonTool = new Store<{ draft: [number, number][]; hover: [number, number] | null; label: string; kind: ZoneKind; height: number }>({
     draft: [],
     hover: null,
     label: "",
+    kind: "no-go",
     height: 1.0,
 })

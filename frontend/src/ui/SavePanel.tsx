@@ -37,7 +37,7 @@ export function SavePanel({ context }: { context: Context }) {
                     </Text>
                 ))}
                 <Text small mono muted>
-                    {name("annotations")} · String (JSON) · {a.boxes.length} boxes, {a.planes.length} planes, {a.points.length} points, {a.areas.length} areas ({a.areas.filter((x) => x.kind === "no-go").length} no-go), {a.prisms?.length ?? 0} polygons
+                    {name("annotations")} · String (JSON) · {a.boxes.length} boxes, {a.planes.length} planes, {a.points.length} points, {a.prisms?.length ?? 0} zones ({a.prisms?.filter((x) => x.kind === "no-go").length ?? 0} no-go, {a.prisms?.filter((x) => x.kind === "keep-in").length ?? 0} keep-in)
                 </Text>
                 <Text small mono muted>{name("views")} · String (JSON) · {a.views?.length ?? 0} saved 2D views</Text>
                 <Text small mono muted>{name("named_locations")} · InteractiveMarkerUpdate · {a.namedLocations?.length ?? 0} places</Text>

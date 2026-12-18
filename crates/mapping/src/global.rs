@@ -27,11 +27,13 @@ pub struct GlobalOptions {
     pub tags: Option<crate::tags::TagOptions>,
     /// the GSC premap step after the map (None = not run)
     pub premap: Option<crate::premap::PremapOptions>,
+    /// camera colors on the map's voxels and the written cloud (None = not run; needs the corrected tf)
+    pub colors: Option<crate::colors::ColorOptions>,
 }
 
 impl Default for GlobalOptions {
     fn default() -> Self {
-        GlobalOptions { use_corrected_tf: true, build: crate::build::BuildOptions::default(), decimation: Decimation::default(), rrd: crate::rrd::RrdOptions::default(), tf: None, tags: None, premap: None }
+        GlobalOptions { use_corrected_tf: true, build: crate::build::BuildOptions::default(), decimation: Decimation::default(), rrd: crate::rrd::RrdOptions::default(), tf: None, tags: None, premap: None, colors: None }
     }
 }
 
@@ -111,8 +113,12 @@ pub fn lcm_path(recording: &Path) -> PathBuf {
 
 /// Writes the map into the recording as `stream` (at `ts`, the recording's start, on a channel of generation
 /// `generation`) and beside it (the .pc2.lcm). Returns the .pc2.lcm's path.
-fn write_cloud(path: &Path, stream: &str, points: &[[f32; 3]], world_frame: &str, ts: f64, generation: f64) -> Result<PathBuf> {
-    let payload = lcm::encode_xyz_cloud(&Header::at(ts, world_frame), points, None);
+fn write_cloud(path: &Path, stream: &str, points: &[[f32; 3]], colors: Option<&[crate::colors::Rgba]>, world_frame: &str, ts: f64, generation: f64) -> Result<PathBuf> {
+    let header = Header::at(ts, world_frame);
+    let payload = match colors {
+        Some(colors) => lcm::encode_xyz_rgb_cloud(&header, points, colors),
+        None => lcm::encode_xyz_cloud(&header, points, None),
+    };
     match dimos_recording::format_of(path)? {
         Format::Db => db::write_stream(&mut db::Connection::open(path)?, stream, lcm::POINT_CLOUD2_TYPE, &[(ts, payload.clone())])?,
         Format::Mcap => mcap_io::append_generated(path, &[mcap_io::GeneratedChannel::lcm(stream, lcm::POINT_CLOUD2_TYPE, generation, vec![(ts, payload.clone())])])?,
@@ -125,15 +131,16 @@ fn write_cloud(path: &Path, stream: &str, points: &[[f32; 3]], world_frame: &str
 }
 
 /// `write_cloud` onto map `map`'s cloud stream (`map/<name>/cloud` / `map_<name>_cloud`): where Generate's map goes.
-pub fn write_named(path: &Path, map: &str, points: &[[f32; 3]], world_frame: &str, ts: f64, generation: f64) -> Result<PathBuf> {
+/// `colors` (camera colors, crate::colors) go in as PCL's packed `rgb` field.
+pub fn write_named(path: &Path, map: &str, points: &[[f32; 3]], colors: Option<&[crate::colors::Rgba]>, world_frame: &str, ts: f64, generation: f64) -> Result<PathBuf> {
     let stream = crate::pipeline::cloud_stream(dimos_recording::format_of(path)?, map);
-    write_cloud(path, &stream, points, world_frame, ts, generation)
+    write_cloud(path, &stream, points, colors, world_frame, ts, generation)
 }
 
 /// `write_cloud` onto the flat `map_cloud` maps lived on before they had names: for rewriting one a recording already
 /// carries there. A map the editor makes goes through `write_named`.
 pub fn write(path: &Path, points: &[[f32; 3]], world_frame: &str, ts: f64, generation: f64) -> Result<PathBuf> {
-    write_cloud(path, crate::pipeline::GLOBAL_MAP_STREAM, points, world_frame, ts, generation)
+    write_cloud(path, crate::pipeline::GLOBAL_MAP_STREAM, points, None, world_frame, ts, generation)
 }
 
 #[cfg(test)]
@@ -165,7 +172,7 @@ mod tests {
             } else {
                 mcap_io::write_fixture(&path, &[("/x", "lcm", lcm::STRING_TYPE, 5.0, lcm::encode_string("x"))]);
             }
-            let beside = write_named(&path, "v1", &[[1.0, 2.0, 3.0]], "world", 5.0, 100.0).unwrap();
+            let beside = write_named(&path, "v1", &[[1.0, 2.0, 3.0]], None, "world", 5.0, 100.0).unwrap();
             assert_eq!(beside.file_name().unwrap().to_string_lossy(), "walk_map_cloud.pc2.lcm");
             let cloud = lcm::decode_point_cloud2(&std::fs::read(&beside).unwrap()).unwrap();
             assert_eq!((cloud.width, cloud.header.frame_id.as_str()), (1, "world"));

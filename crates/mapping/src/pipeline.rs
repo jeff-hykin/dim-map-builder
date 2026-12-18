@@ -112,6 +112,17 @@ pub struct PremapRecord {
     pub calibration_ok: bool,
 }
 
+/// Camera colors (crate::colors): projected onto the map's voxels after loop closure.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorsRecord {
+    pub at: f64,
+    pub options: crate::colors::ColorOptions,
+    pub report: crate::colors::ColorReport,
+    /// when the corrected tf the cameras were placed with was made
+    pub tf_at: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineState {
@@ -121,6 +132,8 @@ pub struct PipelineState {
     pub global_map: Option<GlobalRecord>,
     #[serde(default)]
     pub premap: Option<PremapRecord>,
+    #[serde(default)]
+    pub colors: Option<ColorsRecord>,
 }
 
 /// The state of map `map`'s generation: its own stream, or (for a recording written before map names) the flat

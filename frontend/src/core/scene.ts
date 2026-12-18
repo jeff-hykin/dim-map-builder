@@ -7,7 +7,7 @@ import type { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js
 import { applyLook, CUBE_SHADES, FatLines, LabelPool, makePointMaterial, POINT_STYLES, pushBox, setClipBox, type Viewer } from "dimos-react/three"
 import { DEFAULT_PALETTE, DEFAULT_PERIOD, otherPalette } from "dimos-react"
 import type { Annotations, Box3, Slice } from "./api.ts"
-import { ANNOTATION_COLORS } from "./colors.ts"
+import { ANNOTATION_COLORS, CAMERA_COLORS, zoneColor } from "./colors.ts"
 import { Store } from "./store.ts"
 
 // the library's own types, read off what it exports (its three.ts exports these values, not their type names)
@@ -69,15 +69,30 @@ function insidePolygon(polygon: [number, number][], x: number, y: number) {
     return hit
 }
 
+/** dimos-react's point shader with camera colors added: under USE_CAMERA_COLORS a voxel takes its aColor (RGBA, alpha 0
+ * = no camera saw it: gray) in place of the palette */
+function withCameraColors(material: THREE.ShaderMaterial): THREE.ShaderMaterial {
+    const shader = material.vertexShader
+        .replace("attribute float aIntensity;", "attribute float aIntensity;\nattribute vec4 aColor;")
+        .replace(/(\n\s*vColor = uColorMode == 3[^;]*;)/, "$1\n#ifdef USE_CAMERA_COLORS\n    vColor = aColor.a > 0.5 ? aColor.rgb : vec3(0.35);\n#endif")
+    if (!shader.includes("USE_CAMERA_COLORS") || !shader.includes("attribute vec4 aColor")) {
+        throw new Error("dimos-react's point shader changed: camera colors can't be added to it (core/scene.ts withCameraColors)")
+    }
+    material.vertexShader = shader
+    return material
+}
+
 class PointLayer {
     readonly points: THREE.Points
     readonly geometry = new THREE.BufferGeometry()
     readonly material: THREE.ShaderMaterial
     positions: Float32Array<ArrayBufferLike> = new Float32Array(0)
+    /** RGBA per point (camera colors), or null */
+    colors: Uint8Array | null = null
     range: [number, number] = [0, 1]
 
     constructor(viewer: Viewer) {
-        this.material = makePointMaterial(viewer.pixelsPerMeter)
+        this.material = withCameraColors(makePointMaterial(viewer.pixelsPerMeter))
         this.points = new THREE.Points(this.geometry, this.material)
         this.points.frustumCulled = false
         this.points.renderOrder = 1
@@ -89,13 +104,24 @@ class PointLayer {
         this.geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3))
         this.geometry.setAttribute("aTime", new THREE.BufferAttribute(new Float32Array(count), 1))
         this.geometry.setAttribute("aIntensity", new THREE.BufferAttribute(new Uint8Array(count), 1, true))
+        const colors = this.colors?.length === count * 4 ? this.colors : new Uint8Array(count * 4)
+        this.geometry.setAttribute("aColor", new THREE.BufferAttribute(colors, 4, true))
         this.geometry.setDrawRange(0, count)
         this.geometry.computeBoundingSphere()
         this.range = percentileRange(positions, 2)
     }
 
-    look(look: PointLook) {
+    look(look: PointLook, cameraColors = false) {
         applyLook(this.material, look, this.range)
+        const on = cameraColors && this.colors?.length === (this.positions.length / 3) * 4
+        if (on !== "USE_CAMERA_COLORS" in this.material.defines) {
+            if (on) {
+                this.material.defines.USE_CAMERA_COLORS = ""
+            } else {
+                delete this.material.defines.USE_CAMERA_COLORS
+            }
+            this.material.needsUpdate = true
+        }
     }
 }
 
@@ -145,6 +171,8 @@ export class MapScene {
     readonly cameraListeners = new Set<() => void>()
     /** bumps when the map's points change */
     readonly mapRevision = new Store({ revision: 0 })
+    /** whether the map has camera colors (the colors picker offers them then) */
+    readonly hasColors = new Store({ value: false })
     /** the slice shown, for the 2D views */
     readonly sliceStore = new Store<{ slice: Slice | null }>({ slice: null })
 
@@ -223,8 +251,10 @@ export class MapScene {
 
     /** New map voxels. While the 3D view is hidden (2D mode) only the positions change (the 2D views read them) and
      * the 3D points are rebuilt once, when the 3D view shows again: a run of 2D edits costs the 3D view nothing. */
-    setMap(positions: Float32Array, voxelSize: number) {
+    setMap(positions: Float32Array, voxelSize: number, colors: Uint8Array | null = null) {
         this.voxelSize = voxelSize
+        this.map.colors = colors?.length ? colors : null
+        this.hasColors.set({ value: !!this.map.colors })
         if (this.viewer.paused) {
             this.map.positions = positions
             this.#mapPending = true
@@ -256,7 +286,7 @@ export class MapScene {
         this.raw.set(positions ?? new Float32Array(0))
         this.raw.points.visible = !!positions?.length
         // the raw scans are a second cloud: a different palette from the map's, so the two read apart
-        this.raw.look({ style: "disc", size: 0.08, colorMode: "height", gradient: otherPalette(this.look.gradient), period: this.look.period, axis: 2, rangeMin: null, rangeMax: null, opacity: 1 })
+        this.raw.look({ style: "disc", size: 0.08, colorMode: "height", gradient: otherPalette(this.look.gradient === CAMERA_COLORS ? DEFAULT_PALETTE : this.look.gradient), period: this.look.period, axis: 2, rangeMin: null, rangeMax: null, opacity: 1 })
         this.#rawPath.clear()
         if (path) {
             for (let index = 3; index < path.length; index += 3) {
@@ -316,18 +346,19 @@ export class MapScene {
         if (this.#xray) {
             return
         }
+        const camera = this.look.gradient === CAMERA_COLORS
         this.map.look({
             style: this.look.style,
             size: this.voxelSize * this.look.scale,
             colorMode: "height",
-            gradient: this.look.gradient,
+            gradient: camera ? DEFAULT_PALETTE : this.look.gradient,
             period: this.look.period,
             axis: 2,
             rangeMin: null,
             rangeMax: null,
             opacity: 1,
             cubeShade: this.look.shade ?? "soft",
-        })
+        }, camera)
         this.viewer.requestRender()
     }
 
@@ -359,7 +390,7 @@ export class MapScene {
             }
             for (const item of annotations.prisms ?? []) {
                 const selected = this.#selected?.kind === "prism" && this.#selected.id === item.id
-                const color = selected ? SELECTED : item.source === "agent" ? AGENT : ACCENT
+                const color = selected ? SELECTED : new THREE.Color(zoneColor(item.kind))
                 const top = selected && this.#dragging ? this.#proxy.position.z : item.base + item.height
                 const corners = item.polygon
                 for (let index = 0; index < corners.length; index++) {
@@ -370,7 +401,7 @@ export class MapScene {
                     this.#boxes.push(ax, ay, item.base, ax, ay, top, color)
                 }
                 const [cx, cy] = centroid(corners)
-                this.#labels.place(`${item.label || "polygon"} · ${(top - item.base).toFixed(2)} m`, new THREE.Vector3(cx, cy, top + 0.08), `#${color.getHexString()}`)
+                this.#labels.place(`${item.label || "zone"} · ${item.kind} · ${(top - item.base).toFixed(2)} m`, new THREE.Vector3(cx, cy, top + 0.08), `#${color.getHexString()}`)
             }
             for (const item of annotations.points) {
                 keepPoints.add(item.id)

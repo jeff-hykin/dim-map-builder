@@ -12,7 +12,8 @@ use dimos_recording::Recording;
 use mapping::build::{Cancelled, Progress};
 use mapping::correct::{self, CorrectOptions, Quality};
 use mapping::global::GlobalOptions;
-use mapping::pipeline::{self, GlobalRecord, OdometryRecord, PipelineState, PremapRecord, TagsRecord, TfRecord};
+use mapping::colors::{ColorOptions, Rgba};
+use mapping::pipeline::{self, ColorsRecord, GlobalRecord, OdometryRecord, PipelineState, PremapRecord, TagsRecord, TfRecord};
 use mapping::premap::PremapOptions;
 use mapping::dimslam;
 use mapping::tags::{self, TagOptions};
@@ -326,9 +327,10 @@ pub fn has_correction(state: &PipelineState, tree: &mapping::tf::TfTree) -> bool
     state.tf.as_ref().is_some_and(|tf| tree.edges().iter().any(|e| e.parent == tf.plan.grandparent && e.child == tf.plan.parent))
 }
 
-/// The global map: (the tf step first when the corrected tf is wanted and missing), build, decimate, write the stream,
-/// the .pc2.lcm and maybe the .rrd. Returns the build (for the session's map) and the record.
-pub fn run_global(data_dir: &Path, path: &Path, map: &str, options: &GlobalOptions, estimate_odometry: bool, share: Share, cancel: &AtomicBool) -> Result<(mapping::build::BuildResult, GlobalRecord, Vec<String>)> {
+/// The global map: (the tf step first when the corrected tf is wanted and missing), build, decimate, maybe camera
+/// colors, write the stream, the .pc2.lcm and maybe the .rrd. Returns the build (for the session's map), its voxels'
+/// camera colors when asked for, and the record.
+pub fn run_global(data_dir: &Path, path: &Path, map: &str, options: &GlobalOptions, estimate_odometry: bool, share: Share, cancel: &AtomicBool) -> Result<(mapping::build::BuildResult, Option<Vec<Rgba>>, GlobalRecord, Vec<String>)> {
     let mut options = options.clone();
     let mut notes = Vec::new();
     let GlobalOptions { build, tf, .. } = &mut options;
@@ -374,10 +376,24 @@ pub fn run_global(data_dir: &Path, path: &Path, map: &str, options: &GlobalOptio
         let input = mapping::rrd::RrdInput { recording: &recording, tree: &tree, world: &result.world_frame, map: &decimated, raw_path: &result.raw_path, corrected_path: &result.corrected_path, tags: tag_data };
         rrd_path = Some(mapping::rrd::write(path, &input, &options.rrd, &mut |p| rrd_share.send(p), cancel)?.display().to_string());
     }
+    // camera colors, only through the corrected tf: placed by raw odometry they'd smear wherever it drifted
+    let mut colored = None;
+    if let Some(color_options) = &options.colors {
+        if !options.use_corrected_tf {
+            bail!("camera colors need the corrected tf (useCorrectedTf): they are projected after loop closure");
+        }
+        let color_share = share.part(0.95, 0.98, &[]);
+        let tree = mapping::frames::tf_tree(&recording)?;
+        let (colors, report) = mapping::colors::colorize(&recording, &tree, &result.world_frame, &result.points, result.voxel_size, color_options, &mut |p| color_share.send(p), cancel)?;
+        notes.push(color_note(&report));
+        let record = ColorsRecord { at: now_seconds(), options: color_options.clone(), report, tf_at: state.tf.as_ref().map(|t| t.at) };
+        colored = Some((colors, record));
+    }
     let start = recording.time_range()?.map_or(0.0, |r| r.0);
     drop(recording);
     share.send(Progress { overall: Some(0.98), stage: "Writing the global map".into(), stage_index: 0, stage_count: 1, done: 0, total: 1, note: format!("{} points", decimated.len()) });
-    let lcm = mapping::global::write_named(path, map, &decimated, &result.world_frame, start, generation())?;
+    let decimated_colors = colored.as_ref().map(|(colors, _)| mapping::colors::transfer(&result.points, colors, result.voxel_size, &decimated));
+    let lcm = mapping::global::write_named(path, map, &decimated, decimated_colors.as_deref(), &result.world_frame, start, generation())?;
     let record = GlobalRecord {
         at: now_seconds(),
         points: decimated.len(),
@@ -388,13 +404,74 @@ pub fn run_global(data_dir: &Path, path: &Path, map: &str, options: &GlobalOptio
         lcm_path: lcm.display().to_string(),
         rrd_path,
     };
-    pipeline::update(path, map, |state| state.global_map = Some(record.clone()))?;
+    let colors_record = colored.as_ref().map(|(_, r)| r.clone());
+    pipeline::update(path, map, |state| {
+        state.global_map = Some(record.clone());
+        if colors_record.is_some() {
+            state.colors = colors_record;
+        }
+    })?;
     notes.push(format!("{}: {} points (from {} voxels), {}", pipeline::cloud_stream(dimos_recording::format_of(path)?, map), decimated.len(), result.points.len(), lcm.display()));
     if let Some(premap) = &options.premap {
         let r = run_premap(data_dir, path, map, premap, options.tf.as_ref(), share.part(0.98, 1.0, &[]), cancel)?;
         notes.push(format!("GSC premap: {} keyframes, {} odometry and {} loop edges, {} landmarks", r.keyframes, r.odometry_edges, r.loop_edges, r.landmarks));
     }
-    Ok((result, record, notes))
+    Ok((result, colored.map(|(colors, _)| colors), record, notes))
+}
+
+fn color_note(report: &mapping::colors::ColorReport) -> String {
+    format!("camera colors from {}: {} of {} voxels colored by {} frames ({} tf couldn't place)", report.camera_stream, report.colored, report.voxels, report.frames, report.skipped)
+}
+
+/// The map the editor holds, for the camera colors step: its voxels as built (the recording's world frame), their
+/// size and the frame they're in.
+pub struct HeldMap {
+    pub points: Vec<[f32; 3]>,
+    pub voxel_size: f32,
+    pub world_frame: String,
+}
+
+/// Camera colors (mapping::colors) on the map, after loop closure. When the editor's map is the global map built
+/// through the recording's current corrected tf, its voxels are colored in place and the written cloud recolored;
+/// otherwise the global map step runs first (and the tf step before it when the recording has no corrected tf), with
+/// the colors. Returns the new build when one ran, the colors and the record.
+pub fn run_colors(data_dir: &Path, path: &Path, map: &str, options: &ColorOptions, global: &GlobalOptions, held: Option<HeldMap>, share: Share, cancel: &AtomicBool) -> Result<(Option<mapping::build::BuildResult>, Vec<Rgba>, ColorsRecord, Vec<String>)> {
+    let recording = Recording::open(path)?;
+    let state = pipeline::read(&recording, map)?;
+    let tree = mapping::frames::tf_tree(&recording)?;
+    let current = state.tf.as_ref().filter(|_| has_correction(&state, &tree)).and_then(|tf| {
+        let global = state.global_map.as_ref()?;
+        (global.tf_at == Some(tf.at)).then_some(global)
+    });
+    let held = held.filter(|h| current.is_some_and(|g| g.world_frame == h.world_frame) && !h.points.is_empty());
+    let Some(held) = held else {
+        drop(recording);
+        let global = GlobalOptions { use_corrected_tf: true, colors: Some(options.clone()), ..global.clone() };
+        let (result, colors, _, mut notes) = run_global(data_dir, path, map, &global, false, share, cancel)?;
+        notes.insert(0, "the map wasn't the global map through the corrected tf: built it first".into());
+        let record = pipeline::read(&Recording::open(path)?, map)?.colors.context("the global map step wrote no colors")?;
+        return Ok((Some(result), colors.context("no colors")?, record, notes));
+    };
+    let color_share = share.part(0.0, 0.95, &[]);
+    let (colors, report) = mapping::colors::colorize(&recording, &tree, &held.world_frame, &held.points, held.voxel_size, options, &mut |p| color_share.send(p), cancel)?;
+    let mut notes = vec![color_note(&report)];
+    let record = ColorsRecord { at: now_seconds(), options: options.clone(), report, tf_at: state.tf.as_ref().map(|t| t.at) };
+    // the written global map takes its voxels' colors
+    let stream = pipeline::cloud_stream(recording.format(), map);
+    if let Some((ts, payload)) = recording.latest(&stream)? {
+        let cloud = dimos_recording::lcm::decode_point_cloud2(&payload)?;
+        let frame = cloud.header.frame_id.clone();
+        let points = dimos_recording::points::extract(&cloud)?.points;
+        let cloud_colors = mapping::colors::transfer(&held.points, &colors, held.voxel_size, &points);
+        drop(recording);
+        share.send(Progress { overall: Some(0.97), stage: "Writing the colored global map".into(), stage_index: 0, stage_count: 1, done: 0, total: 1, note: format!("{} points", points.len()) });
+        let lcm = mapping::global::write_named(path, map, &points, Some(&cloud_colors), &frame, ts, generation())?;
+        notes.push(format!("{stream}: {} points recolored, {}", points.len(), lcm.display()));
+    } else {
+        drop(recording);
+    }
+    pipeline::update(path, map, |state| state.colors = Some(record.clone()))?;
+    Ok((None, colors, record, notes))
 }
 
 /// The GSC premap (mapping::premap): (the tf step first when the recording has no corrected tf), GSC's keyframes over
@@ -559,6 +636,13 @@ pub fn status(data_dir: &Path, path: &Path, map: &str) -> Result<Value> {
             "defaults": GlobalOptions::default(),
             "rrdStreams": mapping::rrd::default_streams(&recording)?,
         },
+        "colors": {
+            // a color camera and its intrinsics: what the step projects
+            "camera": tags::pick_camera(&recording, "").ok().filter(|camera| tags::camera_info(&recording, camera, "").is_ok()),
+            "stale": state.colors.as_ref().is_some_and(|c| c.tf_at.is_some() && state.tf.as_ref().map(|t| t.at) != c.tf_at),
+            "record": state.colors,
+            "defaults": ColorOptions::default(),
+        },
         "premap": {
             "present": count(&mapping::names::stream(recording.format(), map, mapping::premap::KEYFRAMES)) > 0,
             "stale": state.premap.as_ref().is_some_and(|p| p.tf_at.is_some() && state.tf.as_ref().map(|t| t.at) != p.tf_at),
@@ -649,9 +733,9 @@ impl App {
         let session_id = id.to_string();
         self.pipeline_job(id, "globalMap", move |app, path, map, share, cancel| {
             let started = now_seconds();
-            let (result, record, notes) = run_global(&app.store.dir, path, map, &options, estimate_odometry, share, cancel)?;
+            let (result, colors, record, notes) = run_global(&app.store.dir, path, map, &options, estimate_odometry, share, cancel)?;
             let chained = notes.iter().any(|n| n.starts_with("no corrected tf"));
-            app.install_map(&session_id, result, options.build.clone(), notes, started)?;
+            app.install_map(&session_id, result, colors, options.build.clone(), notes, started)?;
             Ok(format!(
                 "Global map{}: {} points in {}, written as {} and {}",
                 if chained { " (the tf was corrected first)" } else { "" },
@@ -661,6 +745,43 @@ impl App {
                 record.lcm_path
             ))
         })
+    }
+
+    /// Camera colors on the map (Generate's colors step), after loop closure.
+    pub fn generate_colors(self: &Arc<Self>, id: &str, options: ColorOptions, global: GlobalOptions) -> Result<Job> {
+        let session_id = id.to_string();
+        self.pipeline_job(id, "colors", move |app, path, map, share, cancel| {
+            let started = now_seconds();
+            let held = {
+                let shared = app.require(&session_id)?;
+                let ws = shared.lock().unwrap();
+                ws.map.as_ref().zip(ws.session.build.as_ref()).map(|(m, b)| HeldMap { points: m.points.clone(), voxel_size: m.voxel_size, world_frame: b.world_frame.clone() })
+            };
+            let (built, colors, record, notes) = run_colors(&app.store.dir, path, map, &options, &global, held, share, cancel)?;
+            let summary = format!("Camera colors: {} of {} voxels colored by {} frames of {}", record.report.colored, record.report.voxels, record.report.frames, record.report.camera_stream);
+            match built {
+                Some(result) => app.install_map(&session_id, result, Some(colors), global.build.clone(), notes, started)?,
+                None => app.set_colors(&session_id, colors)?,
+            }
+            Ok(summary)
+        })
+    }
+
+    /// The map's voxels take camera colors (one per voxel, in the map's own order).
+    pub fn set_colors(&self, id: &str, colors: Vec<Rgba>) -> Result<()> {
+        let shared = self.require(id)?;
+        let mut workspace = shared.lock().unwrap();
+        let Some(map) = workspace.map.as_mut() else { bail!("no map") };
+        if colors.len() != map.points.len() {
+            bail!("{} colors for {} voxels: the map changed while it was being colored", colors.len(), map.points.len());
+        }
+        map.colors = colors;
+        workspace.colors_changed();
+        if let Some(map) = &workspace.map {
+            self.store.save_map(&workspace.session.id, map)?;
+        }
+        workspace.session.revision += 1;
+        Ok(())
     }
 
     pub fn generate_premap(self: &Arc<Self>, id: &str, options: PremapOptions, tf_options: Option<CorrectOptions>) -> Result<Job> {
@@ -674,10 +795,10 @@ impl App {
     }
 
     /// A build's result becomes the session's map (what Generate does when it finishes).
-    pub fn install_map(&self, id: &str, result: mapping::build::BuildResult, options: mapping::build::BuildOptions, notes: Vec<String>, started: f64) -> Result<()> {
+    pub fn install_map(&self, id: &str, result: mapping::build::BuildResult, colors: Option<Vec<Rgba>>, options: mapping::build::BuildOptions, notes: Vec<String>, started: f64) -> Result<()> {
         let shared = self.require(id)?;
         let n = result.points.len();
-        let map = MapData { voxel_size: result.voxel_size, points: result.points, normals: result.normals, removed: vec![false; n], raw_path: result.raw_path, corrected_path: result.corrected_path, loops: result.loops };
+        let map = MapData { voxel_size: result.voxel_size, points: result.points, normals: result.normals, removed: vec![false; n], raw_path: result.raw_path, corrected_path: result.corrected_path, loops: result.loops, colors: colors.unwrap_or_default() };
         let summary = BuildSummary {
             voxel_size: result.voxel_size,
             world_frame: result.world_frame,

@@ -1,4 +1,4 @@
-// Right-click in the 2D view on an area or a named point: rename or delete it there (the Places panel lists them too).
+// Right-click in the 2D view on a zone or a named point: rename or delete it there (the Zones and Places panels list them too).
 import { useEffect, useRef, useState } from "react"
 import { Button, Card, Row, Text, TextInput } from "dimos-react"
 import { api } from "../core/api.ts"
@@ -9,7 +9,7 @@ export interface PlanMenuAt {
     id: string
     name: string
     /** what it is, for the menu's words */
-    kind: "area" | "named point"
+    kind: "zone" | "named point"
 }
 
 export function PlanMenu({ menu, sessionId, run, onClose }: { menu: PlanMenuAt; sessionId: string; run: <T>(action: Promise<T>, done?: string) => Promise<T | undefined>; onClose: () => void }) {
@@ -29,7 +29,7 @@ export function PlanMenu({ menu, sessionId, run, onClose }: { menu: PlanMenuAt; 
     const rename = async () => {
         const name = text.trim()
         if (name && name !== menu.name) {
-            await run(api.patch(sessionId, menu.id, { name }), `Renamed to “${name}” (⌘Z to undo)`)
+            await run(api.patch(sessionId, menu.id, menu.kind === "zone" ? { label: name } : { name }), `Renamed to “${name}” (⌘Z to undo)`)
         }
         onClose()
     }

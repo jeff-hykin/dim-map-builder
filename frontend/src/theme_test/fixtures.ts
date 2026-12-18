@@ -104,11 +104,11 @@ export const ANNOTATIONS: Annotations = {
     planes: [{ id: "plane1", label: "door", center: [5, 2.6, 1], normal: [1, 0, 0], size: [1.2, 2], source: "user" }],
     points: [{ id: "point1", label: "charger", position: [11.5, 7.5, 0.1], source: "agent" }],
     floors: [{ index: 0, name: "Ground floor", z: 0 }],
-    areas: [
-        { id: "area1", floor: 0, name: "Kitchen", kind: "zone", polygon: [[5.3, 0.3], [11.7, 0.3], [11.7, 4.7], [5.3, 4.7]] },
-        { id: "area2", floor: 0, name: "Stairwell", kind: "no-go", polygon: [[0.3, 0.3], [2.2, 0.3], [2.2, 2.4], [0.3, 2.4]] },
+    prisms: [
+        { id: "prism1", label: "couch", floor: 0, kind: "no-go", polygon: [[6.2, 6], [8.4, 6], [8.4, 7.4], [6.2, 7.4]], base: 0, height: 0.9, source: "user" },
+        { id: "prism2", label: "Kitchen", floor: 0, kind: "keep-in", polygon: [[5.3, 0.3], [11.7, 0.3], [11.7, 4.7], [5.3, 4.7]], base: 0, height: 2, source: "user" },
+        { id: "prism3", label: "Stairwell", floor: 0, kind: "no-go", polygon: [[0.3, 0.3], [2.2, 0.3], [2.2, 2.4], [0.3, 2.4]], base: 0, height: 2, source: "user" },
     ],
-    prisms: [{ id: "prism1", label: "couch", floor: 0, polygon: [[6.2, 6], [8.4, 6], [8.4, 7.4], [6.2, 7.4]], base: 0, height: 0.9, source: "user" }],
     views: [
         { id: "view1", name: "Whole floor", floor: 0, follow: true, zMin: 0.1, zMax: 1.8, center: [6, 4], pixelsPerMeter: 40 },
         { id: "view2", name: "Kitchen close-up", floor: 0, follow: false, zMin: 0.2, zMax: 1.2, center: [8.5, 2.5], pixelsPerMeter: 90 },
@@ -240,6 +240,7 @@ export const GENERATE_STATUS: GenerateStatus = {
         defaults: DEFAULTS.globalMap,
         rrdStreams: [{ name: "lidar", enabled: true, hz: 2 }, { name: "color_image", enabled: false, hz: 1 }],
     },
+    colors: { camera: "color_image", stale: false, record: null, defaults: { cameraStream: "", cameraInfoStream: "", every: 3, maxRange: 6, minRange: 0.3 } },
     premap: { present: false, stale: false, record: null, defaults: DEFAULTS.premap, odometryStreams: ["odom"] },
 }
 

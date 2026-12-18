@@ -47,6 +47,13 @@ everything else is optional and in any order.
      dimos relocalization loads) and beside it as `<name>_map_cloud.pc2.lcm`; it becomes
      the map in the editor. Optionally an `.rrd` beside the recording too: the map, the paths, each AprilTag drawn as its
      own pattern with its id, and the streams picked at the rates picked (color images at 2 Hz by default).
+  - **Camera colors** (checked by default when the recording has a color camera with CameraInfo; it needs the corrected
+    tf): after loop closure, every 3rd frame of the color camera is placed through the corrected tf at its time and
+    projected onto the map's voxels, with a depth buffer per frame so a voxel behind a nearer surface takes nothing
+    from it; each voxel's color is the average of the frames that saw it. The global map is written with an `rgb`
+    field, Save writes the voxels with it, and the 3D view shows it under Clean up → colors → camera colors. On its
+    own (its Run button) it colors the map in place when that is the global map through the current corrected tf, and
+    builds it first otherwise.
   4. **GSC premap** (opt-in, "GSC premap (to relocalize on)" under Details): what dimos's GSC (`gsc_pgo`) needs to
      relocalize on this map and keep solving it: GSC's own keyframes at their corrected poses, their pose graph, GSC's
      Scan Context per keyframe and the AprilTags as landmarks, written into the recording (`.db` or `.mcap`) under the
@@ -81,8 +88,9 @@ everything else is optional and in any order.
   a noisy wall: the wall in the band becomes one clean slab of its own thickness; nothing outside the band changes), **Fill floor** (brush over a hole in the floor: a plane is fit to the floor around it,
   RANSAC then least squares, so tilted floors and ramps are followed and furniture tops ignored, and the brushed
   columns missing their floor get it at the surrounding floor's thickness; walls and furniture standing there are left
-  alone), **Polygon** (an area drawn in 2D that stands up as a prism in 3D),
-  **named points and areas** (no-go zones), **3D boxes, planes and points**, **Clean up** (floating specks, outliers,
+  alone), **Zones** (a no-go or keep-in polygon drawn from the top in 2D that stands up in 3D from the lowest floor
+  inside it to the height asked for over the highest, so a ramp under it is inside it whole), **named points**,
+  **3D boxes, planes and points**, **Clean up** (floating specks, outliers,
   floor, walls, crop, level), **Saved views**. All undoable. On a phone or tablet one finger uses the picked tool, two
   fingers pan and pinch zooms (the 3D view: one finger turns, two pan and zoom), and a double tap closes a polygon.
 - **Pick a map** after picking a recording, when it holds more than one of the space: each is listed with when it was
@@ -106,7 +114,7 @@ everything else is optional and in any order.
 
 Every action is an HTTP endpoint the page itself uses, and Desktop's agent calls the same ones (listed at `/openapi.json`
 and in `dimos.yaml`, [docs/api.md](docs/api.md)):
-"clean up the floating voxels in this view", "box every chair", "add a no-go area around the stairs".
+"clean up the floating voxels in this view", "box every chair", "add a no-go zone around the stairs".
 
 Your work is never lost: the working session (map edits, undo history, annotations, plans, camera, panels) is kept
 server-side and written to disk on every change, separately from "Save into recording". Refresh or close the tab and
@@ -149,6 +157,6 @@ One compiled binary at runtime: no Python, no dimos needed to build or edit maps
 
 ## Keyboard
 
-`V` 2D / 3D · `M` split · `E` the edit palette · `X` erase · `D` draw · `L` line · `W` straighten wall · `H` fill floor · `P` polygon ·
-`N` named points / areas · `B` 3D boxes · `C` clean up · `⌘Z` / `⇧⌘Z` undo / redo · `⌘S` save · `F` frame the map ·
+`V` 2D / 3D · `M` split · `E` the edit palette · `X` erase · `D` draw · `L` line · `W` straighten wall · `H` fill floor · `P` zones ·
+`N` named points · `B` 3D boxes · `C` clean up · `⌘Z` / `⇧⌘Z` undo / redo · `⌘S` save · `F` frame the map ·
 `T` top view · `G` / `R` / `S` move / turn / resize the selection · `Del` delete it · `Esc` cancel / put the tool down.

@@ -6,6 +6,10 @@ import { Button, Card, Checkbox, Column, DEFAULT_PERIOD, Field, GRADIENTS, Headi
 import { CUBE_SHADES } from "dimos-react/three"
 import type { CubeShade } from "../core/scene.ts"
 import type { Context } from "./context.ts"
+import { CAMERA_COLORS } from "../core/colors.ts"
+import { Store, useStore } from "../core/store.ts"
+
+const NO_COLORS = new Store({ value: false })
 
 interface Tool {
     op: string
@@ -23,6 +27,7 @@ const TOOLS: Tool[] = [
 
 export function CleanPanel({ context }: { context: Context }) {
     const { session, scene, ui, setUi, run } = context
+    const hasColors = useStore(scene?.hasColors ?? NO_COLORS)
     const [params, setParams] = useState<Record<string, Record<string, number>>>(() => Object.fromEntries(TOOLS.map((t) => [t.op, Object.fromEntries((t.params ?? []).map((p) => [p.key, p.value]))])))
     const [previewing, setPreviewing] = useState<string | null>(null)
     const [heights, setHeights] = useState<[number, number]>([-0.5, 2.5])
@@ -193,6 +198,7 @@ export function CleanPanel({ context }: { context: Context }) {
                     value={ui.look.gradient}
                     onChange={(gradient: string) => look({ gradient })}
                     options={[
+                        ...(hasColors.value || ui.look.gradient === CAMERA_COLORS ? [{ value: CAMERA_COLORS, label: hasColors.value ? "camera colors" : "camera colors (none yet: Generate)", group: "from the recording" }] : []),
                         ...PALETTE_NAMES.map((name: string) => ({ value: name, label: PALETTES[name].label, group: "repeating with height" })),
                         ...GRADIENTS.filter((name: string) => !isPalette(name)).map((name: string) => ({ value: name, label: name, group: "one ramp, bottom to top" })),
                     ]}

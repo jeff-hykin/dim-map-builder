@@ -92,6 +92,8 @@ pub struct PlanPoint {
     pub position: [f32; 2],
 }
 
+/// A 2D area on a storey's plan, from sessions and saves before polygons had kinds: read in, then made a [Prism]
+/// (Workspace::areas_to_prisms).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Area {
@@ -103,18 +105,27 @@ pub struct Area {
     pub polygon: Vec<[f32; 2]>,
 }
 
-/// A polygon drawn on a storey's 2D view, standing up from `base` (map-frame z, the local floor when drawn) by `height`.
+/// A zone: a polygon drawn on a storey's 2D view, standing up from `base` (map-frame z: the lowest floor inside it
+/// when drawn) by `height` (to the highest floor inside it plus the height asked for), so uneven ground under it, a
+/// ramp or a step, is inside it whole.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Prism {
     pub id: String,
     pub label: String,
     pub floor: usize,
+    /// "no-go" (navigation stays out of it) or "keep-in" (navigation stays inside it); free text is kept
+    #[serde(default = "no_go")]
+    pub kind: String,
     pub polygon: Vec<[f32; 2]>,
     pub base: f32,
     pub height: f32,
     #[serde(default)]
     pub source: String,
+}
+
+pub fn no_go() -> String {
+    "no-go".into()
 }
 
 /// A 2D map: a saved perspective on the 3D map (a storey, a height band over its floor or absolute, where it looks).
@@ -196,6 +207,8 @@ pub struct Annotations {
     pub points: Vec<PointAnnotation>,
     pub floors: Vec<Floor>,
     pub plan_points: Vec<PlanPoint>,
+    /// before zones: read in and made prisms, never written
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub areas: Vec<Area>,
     pub prisms: Vec<Prism>,
     pub views: Vec<SavedView>,
@@ -311,6 +324,8 @@ pub struct MapData {
     pub raw_path: Vec<[f32; 3]>,
     pub corrected_path: Vec<[f32; 3]>,
     pub loops: Vec<([f32; 3], [f32; 3])>,
+    /// RGBA per voxel from the camera (alpha 0: no frame saw it); empty when the map has no camera colors
+    pub colors: Vec<[u8; 4]>,
 }
 
 impl Session {
@@ -486,6 +501,10 @@ fn encode_map(map: &MapData) -> Vec<u8> {
     floats(&map.corrected_path, &mut out);
     let loop_points: Vec<[f32; 3]> = map.loops.iter().flat_map(|(a, b)| [*a, *b]).collect();
     floats(&loop_points, &mut out);
+    // camera colors, when there are any: after everything a map file held before them
+    if map.colors.len() == map.points.len() {
+        out.extend(map.colors.iter().flatten());
+    }
     out
 }
 
@@ -521,7 +540,8 @@ fn decode_map(bytes: &[u8]) -> Result<MapData> {
     let corrected_path = take(corrected);
     let loop_points = take(loops * 2);
     let loops = loop_points.chunks_exact(2).map(|pair| (pair[0], pair[1])).collect();
-    Ok(MapData { voxel_size, points, normals, removed, raw_path, corrected_path, loops })
+    let colors = if bytes.len() >= offset + n * 4 && n > 0 { bytes[offset..offset + n * 4].chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect() } else { Vec::new() };
+    Ok(MapData { voxel_size, points, normals, removed, raw_path, corrected_path, loops, colors })
 }
 
 #[cfg(test)]
@@ -549,10 +569,16 @@ mod tests {
             raw_path: vec![[0.0; 3]],
             corrected_path: vec![[0.1; 3]],
             loops: vec![([0.0; 3], [1.0; 3])],
+            colors: Vec::new(),
         };
         store.save_map(&id, &map).unwrap();
         let loaded = store.load_map(&id).unwrap().unwrap();
-        assert_eq!((loaded.points, loaded.normals, loaded.removed, loaded.loops), (map.points, map.normals, map.removed, map.loops));
+        assert!(loaded.colors.is_empty(), "a map without camera colors has none");
+        assert_eq!((loaded.points, loaded.normals, loaded.removed, loaded.loops), (map.points.clone(), map.normals.clone(), map.removed.clone(), map.loops.clone()));
+        // camera colors ride along after the rest
+        let colored = MapData { colors: vec![[255, 0, 0, 255], [0, 0, 0, 0]], ..map };
+        store.save_map(&id, &colored).unwrap();
+        assert_eq!(store.load_map(&id).unwrap().unwrap().colors, colored.colors);
         assert!(store.load(&"../x".to_string()).is_err());
     }
 }

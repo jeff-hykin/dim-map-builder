@@ -11,4 +11,14 @@ export const ANNOTATION_COLORS = {
     removal: "#ff5f6d", // theme-ok: data: annotation colors, the same in every theme
     /** the x-ray view's voxels */
     xray: "#5fd0ff", // theme-ok: data: annotation colors, the same in every theme
+    /** a keep-in zone (navigation stays inside it) */
+    keepIn: "#4fd1a5", // theme-ok: data: annotation colors, the same in every theme
+}
+
+/** the map colors choice that shows the map's camera colors (Generate's camera colors step) instead of a palette */
+export const CAMERA_COLORS = "camera"
+
+/** a zone's color by its kind: no-go red, keep-in green */
+export function zoneColor(kind: string): string {
+    return kind === "keep-in" ? ANNOTATION_COLORS.keepIn : ANNOTATION_COLORS.removal
 }

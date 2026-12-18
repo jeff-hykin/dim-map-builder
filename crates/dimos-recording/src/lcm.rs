@@ -480,18 +480,29 @@ impl Writer {
 
 /// An x, y, z float32 cloud (plus an optional float32 `intensity`).
 pub fn encode_xyz_cloud(header: &Header, points: &[[f32; 3]], intensity: Option<&[f32]>) -> Vec<u8> {
-    let step: u32 = if intensity.is_some() { 16 } else { 12 };
+    encode_xyz_with(header, points, intensity.map(|values| ("intensity", values)))
+}
+
+/// An xyz cloud with PCL's packed `rgb` field (a FLOAT32 whose bits are 0x00RRGGBB), what dimos and rviz color by.
+/// A voxel no camera saw (alpha 0) is written neutral gray.
+pub fn encode_xyz_rgb_cloud(header: &Header, points: &[[f32; 3]], colors: &[[u8; 4]]) -> Vec<u8> {
+    let packed: Vec<f32> = colors.iter().map(|c| if c[3] == 0 { [128, 128, 128] } else { [c[0], c[1], c[2]] }).map(|[r, g, b]| f32::from_bits(u32::from_be_bytes([0, r, g, b]))).collect();
+    encode_xyz_with(header, points, Some(("rgb", &packed)))
+}
+
+fn encode_xyz_with(header: &Header, points: &[[f32; 3]], extra: Option<(&str, &[f32])>) -> Vec<u8> {
+    let step: u32 = if extra.is_some() { 16 } else { 12 };
     let mut fields = vec![("x", 0u32), ("y", 4), ("z", 8)];
-    if intensity.is_some() {
-        fields.push(("intensity", 12));
+    if let Some((name, _)) = extra {
+        fields.push((name, 12));
     }
     let mut data = Vec::with_capacity(points.len() * step as usize);
     for (index, point) in points.iter().enumerate() {
         for value in point {
             data.extend_from_slice(&value.to_le_bytes());
         }
-        if let Some(intensity) = intensity {
-            data.extend_from_slice(&intensity[index].to_le_bytes());
+        if let Some((_, values)) = extra {
+            data.extend_from_slice(&values[index].to_le_bytes());
         }
     }
     let mut writer = Writer::new(&POINT_CLOUD2_FINGERPRINT);
@@ -503,6 +514,21 @@ pub fn encode_xyz_cloud(header: &Header, points: &[[f32; 3]], intensity: Option<
     writer.bytes.extend_from_slice(&data);
     writer.u8(1);
     writer.bytes
+}
+
+impl PointCloud2 {
+    /// The packed `rgb` (or `rgba`) field as RGBA (alpha 255), when the cloud has one (little-endian clouds only).
+    pub fn rgb(&self) -> Option<Vec<[u8; 4]>> {
+        let field = self.fields.iter().find(|f| f.name == "rgb" || f.name == "rgba")?;
+        if self.is_bigendian || self.point_step == 0 {
+            return None;
+        }
+        let (offset, step) = (field.offset as usize, self.point_step as usize);
+        Some(self.data.chunks_exact(step).map(|point| {
+            let [_, r, g, b] = u32::from_le_bytes(point[offset..offset + 4].try_into().unwrap()).to_be_bytes();
+            [r, g, b, 255]
+        }).collect())
+    }
 }
 
 /// Any PointCloud2 (its own fields, e.g. a lidar's per-point `offset_time`), as `encode_xyz_cloud` lays one out.

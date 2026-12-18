@@ -9,7 +9,7 @@
 //!   <map>/voxels           sensor_msgs.PointCloud2  the edited voxel map, frame "map/<name>"
 //!   <map>/path             nav_msgs.Path            the loop-closed sensor path, frame "map/<name>"
 //!   <map>/annotations      std_msgs.String          JSON: map ← world transform, boxes, planes, points, polygons,
-//!                                                   floors, named points, areas (no-go zones), views, build summary
+//!                                                   floors, named points, zones (no-go / keep-in), views, build summary
 //!   <map>/views            std_msgs.String          JSON: the saved 2D views (each a storey and a height band)
 //!   <map>/slice            std_msgs.String          JSON: the slicer's view {zMin, zMax, yaw, xMin, xMax, yMin, yMax} or null
 //!   <map>/floor_<n>        nav_msgs.OccupancyGrid   storey n's occupancy grid, when exported; origin z = the floor
@@ -144,8 +144,13 @@ pub fn save(workspace: &Workspace, mut progress: impl FnMut(u64, u64)) -> Result
     let legacy_prefix = legacy_names(format)[1].3;
     let now = crate::workspace::now_seconds();
     let header = Header::at(now, &streams.frame());
-    let (_, points, _) = workspace.visible_points();
-    let map_payload = lcm::encode_xyz_cloud(&header, &points, None);
+    let (indices, points, _) = workspace.visible_points();
+    // camera colors ride along as PCL's packed rgb
+    let colors: Option<Vec<[u8; 4]>> = workspace.map.as_ref().filter(|m| m.colors.len() == m.points.len()).map(|m| indices.iter().map(|i| m.colors[*i as usize]).collect());
+    let map_payload = match &colors {
+        Some(colors) => lcm::encode_xyz_rgb_cloud(&header, &points, colors),
+        None => lcm::encode_xyz_cloud(&header, &points, None),
+    };
     let corrected: Vec<[f32; 3]> = workspace.paths()["corrected"].as_array().map(|list| list.iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect()).unwrap_or_default();
     let poses: Vec<PoseStamped> = corrected
         .iter()
@@ -319,7 +324,9 @@ pub fn load(recording: &Recording, mut session: Session, map: Option<&str>) -> R
         bail!("unknown map_builder schema {}", state.schema);
     }
     let Some((_, map_payload)) = recording.latest(&map_name)? else { bail!("{annotations_name} without {map_name}") };
-    let cloud = dimos_recording::points::extract(&lcm::decode_point_cloud2(&map_payload)?)?;
+    let decoded = lcm::decode_point_cloud2(&map_payload)?;
+    let colors = decoded.rgb().unwrap_or_default();
+    let cloud = dimos_recording::points::extract(&decoded)?;
     // the session keeps the map in the recording's frame and `transform` on top
     let back = state.transform.iso().inverse();
     let to_world = |p: [f32; 3]| mapping::tf::transform_point(&back, p);
@@ -360,7 +367,9 @@ pub fn load(recording: &Recording, mut session: Session, map: Option<&str>) -> R
     session.erased = state.erased;
     session.saved_at = Some(state.saved_at);
     session.history.push(format!("Restored from the recording's saved map \"{}\" ({} voxels)", session.map(), n));
-    let map = MapData { voxel_size: state.voxel_size, points, normals, removed: vec![false; n], raw_path: Vec::new(), corrected_path, loops: Vec::new() };
+    // one color per point, or none (a cloud whose points were filtered on reading would misalign them)
+    let colors = if colors.len() == n { colors } else { Vec::new() };
+    let map = MapData { voxel_size: state.voxel_size, points, normals, removed: vec![false; n], raw_path: Vec::new(), corrected_path, loops: Vec::new(), colors };
     Ok(Some((session, map)))
 }
 
@@ -390,12 +399,14 @@ mod tests {
         // opening reads them in, once
         read_named_locations(&Recording::open(&path).unwrap(), &mut session);
         assert_eq!(session.annotations.named_locations.iter().map(|l| (l.name.as_str(), l.frame.as_str(), l.position)).collect::<Vec<_>>(), vec![("kitchen", "premap", [1.0, 2.0, 0.0])]);
-        let mut ws = Workspace::new(session, Some(room_map()));
+        let mut colored_map = room_map();
+        colored_map.colors = (0..colored_map.points.len()).map(|i| [(i % 256) as u8, 40, 200, 255]).collect();
+        let mut ws = Workspace::new(session, Some(colored_map));
         ws.op("floating", &serde_json::json!({ "minVoxels": 10 }), &crate::workspace::Region::All, false).unwrap();
         ws.rotate_yaw(30.0).unwrap();
         ws.add_box("table", Box3::from_bounds([2.0, 3.0, 0.7], [3.2, 3.8, 0.8]), "user").unwrap();
         ws.generate_plans(true, None, Default::default()).unwrap();
-        ws.add_area(0, "Stairs", "no-go", vec![[4.0, 4.0], [5.0, 4.0], [5.0, 5.0]]).unwrap();
+        ws.add_prism(0, "Stairs", "keep-in", vec![[4.0, 4.0], [5.0, 4.0], [5.0, 5.0]], 1.0, None, "user").unwrap();
         // Modify edits (added voxels), a polygon and a saved view go into the recording too
         let drawn = ws.modify(&crate::workspace::Modify::Draw { floor: 0, path: vec![[1.0, 1.0], [2.0, 1.0]], width: 0.1, height: 1.0 }).unwrap();
         assert!(drawn.changed > 100);
@@ -403,7 +414,7 @@ mod tests {
         let table = ws.visible_points().1.into_iter().find(|p| (p[2] - 0.775).abs() < 0.01).unwrap();
         let erased = ws.modify(&crate::workspace::Modify::Erase { floor: 0, path: vec![[table[0], table[1]]], radius: 0.2, reach: crate::workspace::ZEnd { z_end: Some(1.8), relative: true, full_column: false } }).unwrap();
         assert!(erased.changed > 20, "{}", erased.changed);
-        ws.add_prism(0, "desk", vec![[1.0, 3.0], [2.0, 3.0], [2.0, 4.0]], 0.8, None, "user").unwrap();
+        ws.add_prism(0, "desk", "no-go", vec![[1.0, 3.0], [2.0, 3.0], [2.0, 4.0]], 0.8, None, "user").unwrap();
         ws.add_view(crate::session::SavedView { name: "walls".into(), floor: 0, follow: true, z_min: 0.1, z_max: 1.8, ..Default::default() }).unwrap();
         ws.set_slice(Some(crate::session::Slice { z_min: -0.2, z_max: 2.0, yaw: 0.3, x_min: 0.0, x_max: 5.0, y_min: 0.5, y_max: 6.0 })).unwrap();
         ws.add_named_location("dock", &[3.0, 1.0, 0.0], None, crate::workspace::Shown::ALL, None).unwrap();
@@ -439,7 +450,15 @@ mod tests {
         let (restored, map) = load(&recording, Session::default(), None).unwrap().unwrap();
         assert_eq!(restored.map_name, "v1", "{format}: reopening restores the map it was saved as");
         assert_eq!(map.points.len(), visible);
+        // camera colors come back with their voxels (drawn ones, which no camera saw, as gray)
+        let (indices, _, _) = ws.visible_points();
+        let saved_colors: Vec<[u8; 4]> = indices.iter().map(|i| ws.map.as_ref().unwrap().colors[*i as usize]).map(|c| if c[3] == 0 { [128, 128, 128, 255] } else { c }).collect();
+        assert_eq!(map.colors, saved_colors, "{format}");
         assert_eq!(restored.annotations, ws.session.annotations);
+        // the zones keep their kind, corners, base and height
+        let zones = |a: &crate::session::Annotations| a.prisms.iter().map(|p| (p.label.clone(), p.kind.clone(), p.polygon.clone(), p.base, p.height)).collect::<Vec<_>>();
+        assert_eq!(zones(&restored.annotations).iter().map(|z| (z.0.as_str(), z.1.as_str())).collect::<Vec<_>>(), [("Stairs", "keep-in"), ("desk", "no-go")]);
+        assert_eq!(zones(&restored.annotations), zones(&ws.session.annotations));
         assert_eq!(restored.plans.len(), 1);
         assert_eq!(restored.plans[0].cells, ws.session.plans[0].cells);
         // the restored map, put through its transform, lands where the saved one was

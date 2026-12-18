@@ -4,6 +4,7 @@ pub mod apriltag;
 pub mod aruco;
 mod aruco_dictionaries;
 pub mod build;
+pub mod colors;
 pub mod clock;
 pub mod correct;
 pub mod edit;

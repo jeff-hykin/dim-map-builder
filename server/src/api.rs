@@ -203,6 +203,8 @@ pub fn routes() -> Routes<Arc<App>> {
         .when("you need a loop-closure-corrected tf tree written into a recording")
         .endpoint("POST", "api/sessions/{id}/generate/global-map", "Step 3, the global map, in the background: built through the corrected tf (useCorrectedTf, default true: runs step 2 first when the recording has none) with ray tracing, decimated, written into the recording as map_cloud (one cloud, stamped when written: dimos relocalization's premap) and beside it as <name>_map_cloud.pc2.lcm; it becomes the map in the editor. Options: useCorrectedTf, build {voxelSize, rayTracing, ray {...}, ...}, decimation {voxel, removeOutliers, neighbors, stdRatio}, rrd {enabled, streams [{name, enabled, hz}], map, tags, trajectory} (an .rrd beside the recording).", with_id(json!({ "useCorrectedTf": b("default true"), "build": json!({ "type": "object" }), "decimation": json!({ "type": "object" }), "rrd": json!({ "type": "object" }), "estimateOdometry": b("run dimSLAM first when the recording needs it (step 0)") })), generate_global)
         .when("you need the corrected global map built and written into a recording")
+        .endpoint("POST", "api/sessions/{id}/generate/colors", "Camera colors, in the background, after loop closure: every Nth frame of the color camera (cameraStream / cameraInfoStream, default the one named like a color camera and its CameraInfo) placed by tf through the corrected edge at the frame's time, projected onto the map's voxels with a depth buffer per frame (a voxel behind a nearer surface takes nothing from that frame), each voxel's color the average of the frames that saw it; voxels no frame saw stay uncolored. The map's voxels and the written global map (map_cloud, its .pc2.lcm) take the colors as PCL's packed rgb field, and the 3D view's camera color mode shows them. When the editor's map isn't the global map built through the recording's current corrected tf, step 3 runs first with the colors (and step 2 before it when the recording has none). Options: cameraStream, cameraInfoStream, every (default 3), maxRange (m, default 6), minRange (m, default 0.3); global {...} (step 3's options when it has to run).", with_id(json!({ "cameraStream": s("image stream (default: the color camera)"), "cameraInfoStream": s("its CameraInfo stream (default: found from its name)"), "every": int("use every Nth frame (default 3)"), "maxRange": n("m (default 6)"), "minRange": n("m (default 0.3)"), "global": json!({ "type": "object" }) })), generate_colors)
+        .when("you need the map's voxels colored from the robot's camera, after loop closure")
         .endpoint("POST", "api/sessions/{id}/generate/premap", "Step 4, a GSC premap, in the background: what GSC (dimos's gsc_pgo) needs to relocalize on this map and keep solving it, written into the recording under the map's name (see schema.md, GSC premap). GSC's keyframes over a lidar and its odometry (cloudStream, default the tf step's; odometryStream, default the Odometry whose child frame is the cloud's frame; made by GSC's own keyframing in its body frame bodyFrame, default base_link: every 0.5 m / 10 deg, scans gathered to 2000 points at 0.1 m voxels), each placed by the corrected tf (runs step 2 first when the recording has none; tf = its options then): map/<name>/keyframes (body-frame clouds), keyframe_poses, odometry_edges and loop_edges (nav_msgs.Odometry keyframe/i -> keyframe/j with covariance; loops found by the Map Editor's loop closure at the solved poses), scan_context (GSC's Scan Context descriptor + ring key per keyframe, GSC's own crate) and landmarks (each grouped AprilTag sighting placed in the map, a gsc_msgs.LocationConstraint to apriltag/<id>).", with_id(json!({ "cloudStream": s("the lidar GSC reads (default: the tf step's)"), "odometryStream": s("the Odometry GSC reads (default: the one whose child frame is the cloud's frame)"), "bodyFrame": s("GSC's body frame (base_link): odometry and clouds are moved into it through the static tf"), "keyframeDistanceM": n("GSC keyframe_min_distance_meters (0.5)"), "keyframeRotationDeg": n("GSC keyframe_min_rotation_degrees (10)"), "aggregatePoints": n("GSC auto_aggregate_cloud_size (2000)"), "voxelM": n("GSC submap_resolution (0.1)"), "dropReseenPoints": b("GSC drop_reseen_points (true)"), "scanContext": json!({ "type": "object", "description": "{ rings, sectors, maxRangeM (0 = from the first keyframe), lidarHeightM, scanReachShare, topK, matchThreshold }: GSC's scan_context_* config" }), "landmarkPrefix": s("landmark name prefix (apriltag/)"), "tf": json!({ "type": "object", "description": "the tf step's options, when it has to run first" }) })), generate_premap)
         .when("you need a GSC premap (keyframes, pose graph, scan context, AprilTag landmarks) written into a recording, for GSC to relocalize on its map")
         .endpoint("POST", "api/sessions/{id}/generate/recorded-map", "Skip Generate: the newest message of the recording's own global_map PointCloud2 (status recordedMap: dimos's global_map stream, /global_map or <namespace>/global_map) becomes the map, in its own frame, in the background. A voxel map keeps its points (its spacing is the voxel size); a denser cloud is thinned to 5 cm. Nothing is written into the recording. Options: stream (default: recordedMap), voxelSize (m; thin to it).", with_id(json!({ "stream": s("the cloud stream to take the newest message of (default: the recording's global_map)"), "voxelSize": n("thin the map to this voxel, meters (default: keep a voxel map as it is)") })), generate_recorded)
@@ -221,10 +223,10 @@ pub fn routes() -> Routes<Arc<App>> {
         .when("you need the rotation that squares the walls to the axes")
         .endpoint("POST", "api/sessions/{id}/modify", "Brush edits on a storey (undoable), map-frame x, y meters. tool=erase: remove what stands on the floor along path [[x, y], ...] of radius, up to zEnd (m over the local floor when relative, default 1.8; fullColumn = everything up to the next storey): every voxel in the columns the brush touches goes but the floor (a lone speck goes in one click), nothing is added. tool=draw: add voxels along path of width (default 0.1) up to height (default 1 m). tool=straighten: replace a noisy wall along from..to (width band, default 0.4; up to zEnd, default 2.5) with one straight slab (thickness = the wall's own unless given). tool=fill_floor: fill the holes in the floor along path of radius (default 0.5): a plane is fit (RANSAC + least squares) to the floor's top surface within 1.5 m of the stroke, so a tilted floor or ramp is followed and furniture tops are ignored; every brushed column with no floor near the plane and nothing standing on it (a wall, furniture) gets the surrounding floor's thickness of voxels on it; an error when there's too little floor around to fit. Returns { label, changed, remaining } (fill_floor also detail: the plane's z, tilt, thickness).", with_id(json!({ "tool": required(s("erase | draw | straighten | fill_floor")), "floor": required(int("storey index")), "path": path_2d("erase/draw/fill_floor: [[x, y], ...]"), "radius": n("erase/fill_floor: brush radius, m"), "width": n("draw/straighten: band width, m"), "height": n("draw: wall height, m"), "from": numbers("straighten: [x, y]"), "to": numbers("straighten: [x, y]"), "thickness": n("straighten: slab thickness, m"), "zEnd": n("erase/straighten: how high it reaches, m (erase default 1.8, straighten 2.5)"), "relative": b("zEnd over the local floor (default true)"), "fullColumn": b("erase/straighten: reach up to the next storey, ignoring zEnd") })), modify)
         .when("you need to erase, draw, straighten walls or fill holes in a floor")
-        .endpoint("GET", "api/sessions/{id}/annotations", "Every annotation, by kind: boxes, planes, points, floors, namedLocations (dimos's named locations), areas, prisms, views (saved 2D views), the slice; each with its id.", with_id(json!({})), list_annotations)
-        .when("you need the labelled boxes, points, areas or views on the map")
-        .endpoint("POST", "api/sessions/{id}/annotations", "Add an annotation (undoable). type=box {label, box}; plane {label, center, normal, size [w, h]}; point {label, position}; namedLocation {name, position [x, y, z], or [x, y] with floor} (one of dimos's named locations, the premap module's: unique by name, written into the recording on Save; it stands on the top of what is at or under the point, the floor or a table, box or shelf, never in the air; shown {surfaces: [zMin, zMax], floor?} limits that to the heights a view draws; yaw: the heading to face on arrival, radians about +z, none for any; PATCH {yaw} sets or (null) clears it); planPoint {floor, name, position [x, y]} (the same, from a floor plan); area {floor, name, kind (\"no-go\" = navigation avoids it, \"zone\", ...), polygon [[x, y], ...]}; prism {floor, label, polygon, height (default 1), base?} (a polygon standing up from the local floor); view {name, floor, zMin, zMax, center?, follow} (a saved 2D view). label and name stand in for each other. source: who made it (default user; pass \"agent\"). Returns { id }.", with_id(json!({ "type": required(s("box | plane | point | namedLocation | planPoint | area | prism | view")), "label": s("box / plane / point / prism label"), "name": s("namedLocation / planPoint / area / view"), "box": box_schema.clone(), "center": numbers("plane: [x, y, z]; view: [x, y]"), "normal": numbers("plane: [x, y, z]"), "size": numbers("plane: [w, h]"), "position": numbers("point: [x, y, z]; namedLocation: [x, y, z], or [x, y] with floor; planPoint: [x, y]"), "floor": int("storey index"), "kind": s("area kind: no-go, zone, ..."), "polygon": path_2d("[[x, y], ...]"), "height": n("prism: m (default 1)"), "base": n("prism: m over the local floor"), "yaw": n("namedLocation: heading to face on arrival, radians about +z (default none)"), "zMin": n("view: m (default 0.1)"), "zMax": n("view: m (default 1.8)"), "follow": b("view: z over the local floor (default true)"), "source": s("user | agent") })), add_annotation)
-        .when("you want to label an object, place, area or view on the map")
+        .endpoint("GET", "api/sessions/{id}/annotations", "Every annotation, by kind: boxes, planes, points, floors, namedLocations (dimos's named locations), prisms (zones: no-go / keep-in polygons with a height), views (saved 2D views), the slice; each with its id.", with_id(json!({})), list_annotations)
+        .when("you need the labelled boxes, points, zones or views on the map")
+        .endpoint("POST", "api/sessions/{id}/annotations", "Add an annotation (undoable). type=box {label, box}; plane {label, center, normal, size [w, h]}; point {label, position}; namedLocation {name, position [x, y, z], or [x, y] with floor} (one of dimos's named locations, the premap module's: unique by name, written into the recording on Save; it stands on the top of what is at or under the point, the floor or a table, box or shelf, never in the air; shown {surfaces: [zMin, zMax], floor?} limits that to the heights a view draws; yaw: the heading to face on arrival, radians about +z, none for any; PATCH {yaw} sets or (null) clears it); planPoint {floor, name, position [x, y]} (the same, from a floor plan); prism {floor, label, kind (\"no-go\" = navigation stays out, \"keep-in\" = navigation stays inside; default no-go), polygon [[x, y], ...], height (default 1), base?} (a zone: a polygon drawn from the top standing from the lowest floor inside it to height over the highest, so a ramp or step under it is inside it whole; with base, from base up by height; moving its corners refits it); area = a prism named by name (areas are zones now); view {name, floor, zMin, zMax, center?, follow} (a saved 2D view). label and name stand in for each other. source: who made it (default user; pass \"agent\"). Returns { id }.", with_id(json!({ "type": required(s("box | plane | point | namedLocation | planPoint | area | prism | view")), "label": s("box / plane / point / prism label"), "name": s("namedLocation / planPoint / area / view"), "box": box_schema.clone(), "center": numbers("plane: [x, y, z]; view: [x, y]"), "normal": numbers("plane: [x, y, z]"), "size": numbers("plane: [w, h]"), "position": numbers("point: [x, y, z]; namedLocation: [x, y, z], or [x, y] with floor; planPoint: [x, y]"), "floor": int("storey index"), "kind": s("prism kind: no-go | keep-in"), "polygon": path_2d("[[x, y], ...]"), "height": n("prism: m over the highest floor inside it (default 1); with base, m over base"), "base": n("prism: z of its bottom (default: the lowest floor inside it)"), "yaw": n("namedLocation: heading to face on arrival, radians about +z (default none)"), "zMin": n("view: m (default 0.1)"), "zMax": n("view: m (default 1.8)"), "follow": b("view: z over the local floor (default true)"), "source": s("user | agent") })), add_annotation)
+        .when("you want to label an object, place, zone or view on the map")
         .endpoint("PATCH", "api/sessions/{id}/annotations/{annotation}", "Change an annotation's fields by id (undoable; the body is merged into it), e.g. {\"label\": \"desk\"} or {\"box\": {\"center\": [..], \"size\": [..], \"yaw\": 0}}. Returns { ok: true }.", with_id(json!({ "annotation": required(s("annotation id")) })), patch_annotation)
         .when("you need to rename, move or resize an annotation")
         .endpoint("DELETE", "api/sessions/{id}/annotations/{annotation}", "Delete an annotation by id (undoable). Returns { ok: true }.", with_id(json!({ "annotation": required(s("annotation id")) })), delete_annotation)
@@ -237,7 +239,7 @@ pub fn routes() -> Routes<Arc<App>> {
         .when("you need to find furniture or other objects on the floor")
         .endpoint("POST", "api/sessions/{id}/plans", "Make 2D floor plans (occupancy: walls/furniture vs free floor) from the 3D map (undoable), one per storey when multiFloor (default true), optionally at explicit floor heights. Returns { floors: [{ index, name, z }] }; GET .../plans/{floor} gives each.", with_id(json!({ "multiFloor": b("one plan per storey (default true)"), "levels": numbers("floor heights (m); default: found from the map"), "options": json!({ "type": "object", "description": "{resolution (m per pixel, default 0.05), obstacleMin (0.15), obstacleMax (1.8), floorBand (0.12)}: meters over the floor" }) })), plans)
         .when("you need 2D floor plans made from the 3D map")
-        .endpoint("GET", "api/sessions/{id}/plans/{floor}", "A floor plan (images[0]: white free, black occupied, grey unknown; +y up) with its z, origin, resolution, width, height and pixelToMeters so pixels map to meters, plus the named locations standing on that floor and its areas. `{floor}.png` is the bare image.", with_id(json!({ "floor": required(s("storey index (or `N.png` for the bare image)")) })), plan)
+        .endpoint("GET", "api/sessions/{id}/plans/{floor}", "A floor plan (images[0]: white free, black occupied, grey unknown; +y up) with its z, origin, resolution, width, height and pixelToMeters so pixels map to meters, plus the named locations standing on that floor and its zones (prisms). `{floor}.png` is the bare image.", with_id(json!({ "floor": required(s("storey index (or `N.png` for the bare image)")) })), plan)
         .when("you need to see a floor plan or map its pixels to meters")
         .endpoint("POST", "api/sessions/{id}/undo", "Undo the last edit (anyone's). Returns { undone: its label, or null }.", with_id(json!({})), undo)
         .when("you want to undo the last edit")
@@ -249,6 +251,7 @@ pub fn routes() -> Routes<Arc<App>> {
         .when("you want to upload the recording to Dimensional cloud")
         // the page's plumbing: binary map data, its reports (events reach it over zenoh: desktop::spawn_relay)
         .plumbing("GET", "api/sessions/{id}/points.bin", points)
+        .plumbing("GET", "api/sessions/{id}/colors.bin", colors)
         .plumbing("GET", "api/sessions/{id}/preview.bin", preview)
         .plumbing("PUT", "api/sessions/{id}/view", report_view)
         .plumbing("POST", "api/captures/{request}", capture)
@@ -411,7 +414,7 @@ async fn status(State(app): State<Arc<App>>, Query(args): Args) -> Result<Json<V
         "voxelSize": summary["voxelSize"],
         "bounds": summary["bounds"],
         "floors": annotations["floors"],
-        "counts": { "boxes": count("boxes"), "planes": count("planes"), "points": count("points"), "areas": count("areas"), "prisms": count("prisms"), "views": count("views") },
+        "counts": { "boxes": count("boxes"), "planes": count("planes"), "points": count("points"), "prisms": count("prisms"), "views": count("views") },
         "plans": summary["plans"].as_array().map_or(0, |a| a.len()),
         "job": summary["job"],
         "postProcess": summary["postProcess"],
@@ -680,6 +683,19 @@ async fn generate_global(State(app): State<Arc<App>>, Path(id): Path<String>, Bo
     Ok(Json(json!({ "job": app.generate_global(&id, options, estimate_odometry(&body))? })))
 }
 
+async fn generate_colors(State(app): State<Arc<App>>, Path(id): Path<String>, Body(body): Body) -> Result<Json<Value>> {
+    let (id, _) = session(&app, &id)?;
+    let options = merged(mapping::colors::ColorOptions::default(), &body).context("camera color options")?;
+    let global = merged(mapping::global::GlobalOptions::default(), &body["global"]).context("global map options")?;
+    Ok(Json(json!({ "job": app.generate_colors(&id, options, global)? })))
+}
+
+async fn colors(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Response> {
+    let (_, workspace) = session(&app, &id)?;
+    let bytes = tokio::task::spawn_blocking(move || workspace.lock().unwrap().colors_bytes()).await?;
+    Ok(binary(bytes))
+}
+
 async fn generate_premap(State(app): State<Arc<App>>, Path(id): Path<String>, Body(body): Body) -> Result<Json<Value>> {
     let (id, workspace) = session(&app, &id)?;
     let options = merged(mapping::premap::PremapOptions::default(), &body).context("premap options")?;
@@ -871,11 +887,21 @@ pub enum NewAnnotation {
         yaw: Option<f32>,
     },
     #[serde(rename_all = "camelCase")]
-    Area { floor: usize, name: String, kind: String, polygon: Vec<[f32; 2]> },
+    Area {
+        floor: usize,
+        name: String,
+        #[serde(default = "crate::session::no_go")]
+        kind: String,
+        polygon: Vec<[f32; 2]>,
+        #[serde(default = "one_meter")]
+        height: f32,
+    },
     #[serde(rename_all = "camelCase")]
     Prism {
         floor: usize,
         label: String,
+        #[serde(default = "crate::session::no_go")]
+        kind: String,
         polygon: Vec<[f32; 2]>,
         #[serde(default = "one_meter")]
         height: f32,
@@ -899,8 +925,8 @@ pub fn add(workspace: &mut Workspace, annotation: NewAnnotation) -> anyhow::Resu
         NewAnnotation::Point { label, position, source: by } => workspace.add_point(&label, position, &source(by)),
         NewAnnotation::PlanPoint { floor, name, position } => workspace.add_named_location(&name, &position, Some(floor), Default::default(), None),
         NewAnnotation::NamedLocation { name, position, floor, shown, yaw } => workspace.add_named_location(&name, &position, floor, shown.unwrap_or_default(), yaw),
-        NewAnnotation::Area { floor, name, kind, polygon } => workspace.add_area(floor, &name, &kind, polygon),
-        NewAnnotation::Prism { floor, label, polygon, height, base, source: by } => workspace.add_prism(floor, &label, polygon, height, base, &source(by)),
+        NewAnnotation::Area { floor, name, kind, polygon, height } => workspace.add_prism(floor, &name, &kind, polygon, height, None, "user"),
+        NewAnnotation::Prism { floor, label, kind, polygon, height, base, source: by } => workspace.add_prism(floor, &label, &kind, polygon, height, base, &source(by)),
         NewAnnotation::View(view) => workspace.add_view(view),
     }
 }
@@ -1016,7 +1042,7 @@ async fn plan(State(app): State<Arc<App>>, Path((id, floor)): Path<(String, Stri
         "height": plan.height,
         "pixelToMeters": "x = origin[0] + (column + 0.5) * resolution; y = origin[1] + (height - 1 - row + 0.5) * resolution (row 0 is the image's top)",
         "points": annotations.named_locations.iter().filter(|l| workspace.storey_at(l.position[2]) == index).collect::<Vec<_>>(),
-        "areas": annotations.areas.iter().filter(|a| a.floor == index).collect::<Vec<_>>(),
+        "zones": annotations.prisms.iter().filter(|p| p.floor == index).collect::<Vec<_>>(),
         "images": [{ "mimeType": "image/png", "data": image }],
     }))
     .into_response())

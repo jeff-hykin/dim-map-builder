@@ -3,6 +3,7 @@ import type { MapScene } from "../core/scene.ts"
 import type { Session } from "../core/api.ts"
 import { AUTO_RANGE, type FloorModel, type SliceRange } from "../core/slice.ts"
 import type { CubeShade } from "../core/scene.ts"
+import { CAMERA_COLORS } from "../core/colors.ts"
 import { DEFAULT_PALETTE, DEFAULT_PERIOD, GRADIENTS as RAMPS, PALETTE_NAMES } from "dimos-react"
 
 type IconName = string
@@ -22,8 +23,8 @@ export const TOOLS: { id: ToolId; icon: IconName; label: string; key: string; vi
     { id: "line", icon: "line", label: "Draw a line", key: "l", view: "2d" },
     { id: "straighten", icon: "ruler", label: "Straighten a wall", key: "w", view: "2d" },
     { id: "fill_floor", icon: "fill", label: "Fill floor (holes)", key: "h", view: "2d" },
-    { id: "polygon", icon: "polygon", label: "Polygon (an area with a height)", key: "p", view: "2d" },
-    { id: "places", icon: "pin", label: "Named points and areas", key: "n", view: "2d" },
+    { id: "polygon", icon: "polygon", label: "Zones (no-go / keep-in)", key: "p", view: "2d" },
+    { id: "places", icon: "pin", label: "Named points", key: "n", view: "2d" },
     { id: "annotate", icon: "cube", label: "Boxes, planes and points in 3D", key: "b", view: "3d" },
     { id: "clean", icon: "sparkle", label: "Clean up (floating specks, outliers, floor, walls, crop, level)", key: "c", view: "3d" },
     { id: "views", icon: "eye", label: "Saved 2D views", key: "", view: "any" },
@@ -83,7 +84,7 @@ export const DEFAULT_UI: UiState = {
 export function restoreUi(saved: Partial<UiState>): UiState {
     const restored: UiState = { ...DEFAULT_UI, ...saved }
     const look = saved.look
-    if (look && ((look.period === undefined && look.gradient === "memworld") || !GRADIENTS.includes(look.gradient))) {
+    if (look && ((look.period === undefined && look.gradient === "memworld") || !(GRADIENTS.includes(look.gradient) || look.gradient === CAMERA_COLORS))) {
         restored.look = { ...look, gradient: DEFAULT_UI.look.gradient, period: DEFAULT_UI.look.period }
     }
     return restored

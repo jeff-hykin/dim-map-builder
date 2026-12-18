@@ -1,6 +1,6 @@
 //! One open session's logic, independent of HTTP: the map in the map frame, every edit (undoable), the cleanup
 //! tools, floors and plans. The API and the MCP tools both call these; nothing here knows who asked.
-use crate::session::{Annotations, Area, BoxAnnotation, Floor, MapData, NamedLocation, PlaneAnnotation, PointAnnotation, Prism, SavedView, Session, Transform, UndoEntry};
+use crate::session::{Annotations, BoxAnnotation, Floor, MapData, NamedLocation, PlaneAnnotation, PointAnnotation, Prism, SavedView, Session, Transform, UndoEntry};
 use anyhow::{bail, Context, Result};
 use mapping::edit::{Edit, Reach, Stroke};
 use mapping::floor::{FloorModel, FloorOptions};
@@ -163,7 +163,39 @@ impl Workspace {
         let mut workspace = Workspace { session, map, points: Vec::new(), normals: Vec::new(), map_version: (now_seconds() * 1000.0) as u64, discarded: false, floor_cache: None, odometry_pending: None, recorded_map: None };
         workspace.refresh_frame();
         workspace.named_points_to_locations();
+        workspace.areas_to_prisms();
         workspace
+    }
+
+    /// The map's camera colors changed: the page fetches its points again.
+    pub fn colors_changed(&mut self) {
+        self.map_version += 1;
+    }
+
+    /// A session's 2D areas (before zones had a height) become zones of the same kind, spanning the floor inside them
+    /// plus 2 m: an area held its whole column.
+    fn areas_to_prisms(&mut self) {
+        if self.session.annotations.areas.is_empty() || self.map.is_none() {
+            return;
+        }
+        let areas = std::mem::take(&mut self.session.annotations.areas);
+        let model = self.floor_model().ok();
+        let levels: Vec<f32> = self.session.annotations.floors.iter().map(|f| f.z).collect();
+        for area in &areas {
+            let level = levels.get(area.floor).copied().unwrap_or(0.0);
+            let (low, high) = model.as_ref().and_then(|m| m.range_in_polygon(area.floor, &area.polygon)).unwrap_or((level, level));
+            let prism = Prism { id: area.id.clone(), label: area.name.clone(), floor: area.floor, kind: area.kind.clone(), polygon: area.polygon.clone(), base: low, height: high - low + 2.0, source: "user".into() };
+            self.session.annotations.prisms.push(prism);
+        }
+        self.session.history.push(format!("Areas on the floor plan are now zones ({})", areas.len()));
+    }
+
+    /// The base and height of a zone over `polygon` on storey `floor`: from the lowest floor inside it to `clearance`
+    /// over the highest, so a ramp or a step under it is inside it whole.
+    fn zone_span(&mut self, floor: usize, polygon: &[[f32; 2]], clearance: f32) -> Result<(f32, f32)> {
+        let level = self.require_floor(floor)?[floor].z;
+        let (low, high) = self.floor_model()?.range_in_polygon(floor, polygon).unwrap_or((level, level));
+        Ok((low, high - low + clearance))
     }
 
     /// A session's named points on a floor plan (before they were dimos's named locations) become named locations,
@@ -235,6 +267,12 @@ impl Workspace {
             }
         }
         out
+    }
+
+    /// RGBA per voxel of points_bytes (the same voxels, in the same order); empty when the map has no camera colors.
+    pub fn colors_bytes(&self) -> Vec<u8> {
+        let Some(map) = self.map.as_ref().filter(|m| m.colors.len() == m.points.len()) else { return Vec::new() };
+        map.colors.iter().zip(&map.removed).filter(|(_, removed)| !**removed).flat_map(|(c, _)| *c).collect()
     }
 
     pub fn paths(&self) -> serde_json::Value {
@@ -536,6 +574,9 @@ impl Workspace {
             map.points.push(apply(&inverse, *p));
             map.normals.push(rotate(&inverse, *n));
             map.removed.push(false);
+            if !map.colors.is_empty() {
+                map.colors.push([0; 4]);
+            }
         }
         self.points.extend(&edit.add);
         self.normals.extend(&edit.add_normals);
@@ -649,6 +690,20 @@ impl Workspace {
             Some(_) => format!("Edit {id}"),
             None => format!("Delete {id}"),
         };
+        // a zone's corners moved without a new base or height: it is refitted to the floor inside it, keeping its
+        // clearance over the highest floor
+        let mut patch = patch.cloned();
+        if let (Some(object), Some(prism)) = (patch.as_mut().and_then(|p| p.as_object_mut()), self.session.annotations.prisms.iter().find(|p| p.id == id).cloned()) {
+            if let (Some(polygon), false, false) = (object.get("polygon").cloned(), object.contains_key("base"), object.contains_key("height")) {
+                let polygon: Vec<[f32; 2]> = serde_json::from_value(polygon).context("polygon: [[x, y], ...]")?;
+                let (_, old_high) = self.zone_span(prism.floor, &prism.polygon, 0.0).map(|(low, rise)| (low, low + rise))?;
+                let clearance = (prism.base + prism.height - old_high).max(0.01);
+                let (base, height) = self.zone_span(prism.floor, &polygon, clearance)?;
+                object.insert("base".into(), serde_json::json!(base));
+                object.insert("height".into(), serde_json::json!(height));
+            }
+        }
+        let patch = patch.as_ref();
         self.edit_annotations(&label, |a| {
             fn patch_list<T: Serialize + for<'de> Deserialize<'de>>(list: &mut Vec<T>, id: &str, patch: Option<&serde_json::Value>, get_id: impl Fn(&T) -> &str) -> Result<bool> {
                 let Some(index) = list.iter().position(|item| get_id(item) == id) else { return Ok(false) };
@@ -670,7 +725,6 @@ impl Workspace {
                 || patch_list(&mut a.points, id, patch, |x| &x.id)?
                 || patch_list(&mut a.plan_points, id, patch, |x| &x.id)?
                 || patch_list(&mut a.named_locations, id, patch, |x| &x.id)?
-                || patch_list(&mut a.areas, id, patch, |x| &x.id)?
                 || patch_list(&mut a.prisms, id, patch, |x| &x.id)?
                 || patch_list(&mut a.views, id, patch, |x| &x.id)?;
             if !found {
@@ -756,21 +810,6 @@ impl Workspace {
         })
     }
 
-    pub fn add_area(&mut self, floor: usize, name: &str, kind: &str, polygon: Vec<[f32; 2]>) -> Result<String> {
-        let floors = self.require_floor(floor)?;
-        if polygon.len() < 3 {
-            bail!("an area needs at least 3 corners");
-        }
-        let id = new_id("area-");
-        let area = Area { id: id.clone(), floor, name: name.into(), kind: kind.into(), polygon };
-        self.edit_annotations(&format!("Add {kind} area \"{name}\""), |a| {
-            a.floors = floors;
-            a.areas.push(area);
-            Ok(())
-        })?;
-        Ok(id)
-    }
-
     /// The storeys (named once, then kept: plan annotations refer to them by index), checked to have `floor`.
     fn require_floor(&self, floor: usize) -> Result<Vec<Floor>> {
         let floors = if self.session.annotations.floors.is_empty() {
@@ -786,27 +825,21 @@ impl Workspace {
         }
     }
 
-    /// A polygon on a storey, standing up `height` from its local floor (the median floor under its corners and
-    /// center) unless `base` is given.
-    pub fn add_prism(&mut self, floor: usize, label: &str, polygon: Vec<[f32; 2]>, height: f32, base: Option<f32>, source: &str) -> Result<String> {
+    /// A zone on a storey: a polygon standing from the lowest floor inside it to `height` over the highest (a ramp
+    /// under it is inside it whole), or from `base` up by `height` when a base is given.
+    pub fn add_prism(&mut self, floor: usize, label: &str, kind: &str, polygon: Vec<[f32; 2]>, height: f32, base: Option<f32>, source: &str) -> Result<String> {
         let floors = self.require_floor(floor)?;
         if polygon.len() < 3 {
             bail!("a polygon needs at least 3 corners");
         }
-        let base = match base {
-            Some(base) => base,
-            None => {
-                let model = self.floor_model()?;
-                let n = polygon.len() as f32;
-                let center = [polygon.iter().map(|p| p[0]).sum::<f32>() / n, polygon.iter().map(|p| p[1]).sum::<f32>() / n];
-                let mut under: Vec<f32> = polygon.iter().chain([&center]).filter_map(|p| model.height_at(floor, p[0], p[1])).collect();
-                under.sort_by(|a, b| a.total_cmp(b));
-                under.get(under.len() / 2).copied().unwrap_or(floors[floor].z)
-            }
+        let (base, height) = match base {
+            Some(base) => (base, height),
+            None => self.zone_span(floor, &polygon, height)?,
         };
         let id = new_id("poly-");
-        let prism = Prism { id: id.clone(), label: label.into(), floor, polygon, base, height: height.max(0.01), source: source.into() };
-        self.edit_annotations(&format!("Add polygon \"{label}\""), |a| {
+        let kind = if kind.is_empty() { "no-go" } else { kind };
+        let prism = Prism { id: id.clone(), label: label.into(), floor, kind: kind.into(), polygon, base, height: height.max(0.01), source: source.into() };
+        self.edit_annotations(&format!("Add {kind} zone \"{label}\""), |a| {
             a.floors = floors;
             a.prisms.push(prism);
             Ok(())
@@ -885,7 +918,7 @@ impl Workspace {
             .map(|f| Floor { name: names.get(f.index).cloned().filter(|n| !n.is_empty() && found.len() > 1 || found.len() == 1).unwrap_or(f.name.clone()), ..f.clone() })
             .collect();
         annotations.plan_points.retain(|p| p.floor < floors.len());
-        annotations.areas.retain(|a| a.floor < floors.len());
+        annotations.prisms.retain(|p| p.floor < floors.len());
         let plans_before = std::mem::replace(&mut self.session.plans, plans.clone());
         self.session.annotations = annotations.clone();
         self.record(UndoEntry {
@@ -1085,7 +1118,7 @@ pub mod tests {
         ws.undo();
         assert_eq!(ws.remaining(), total);
         // a polygon stands on the local floor, 1 m tall; it moves with the map
-        let id = ws.add_prism(0, "desk", vec![[1.0, 1.0], [2.0, 1.0], [2.0, 2.0], [1.0, 2.0]], 1.0, None, "user").unwrap();
+        let id = ws.add_prism(0, "desk", "no-go", vec![[1.0, 1.0], [2.0, 1.0], [2.0, 2.0], [1.0, 2.0]], 1.0, None, "user").unwrap();
         let prism = ws.session.annotations.prisms[0].clone();
         assert!((prism.base - 0.025).abs() < 0.05, "{}", prism.base);
         ws.update_annotation(&id, Some(&serde_json::json!({ "height": 1.5 }))).unwrap();
@@ -1223,18 +1256,77 @@ pub mod tests {
     #[test]
     fn plans_and_plan_annotations() {
         let mut ws = Workspace::new(Session { stage: "map".into(), ..Default::default() }, Some(room_map()));
-        assert!(ws.add_area(5, "x", "no-go", vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]).is_err(), "no floor 5");
+        assert!(ws.add_prism(5, "x", "no-go", vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], 1.0, None, "user").is_err(), "no floor 5");
         let floors = ws.generate_plans(true, None, PlanOptions::default()).unwrap();
         assert_eq!(floors.len(), 1);
         assert_eq!(ws.session.plans.len(), 1);
         let (free, occupied, _) = ws.session.plans[0].counts();
         assert!(free > 5000 && occupied > 100, "{free} {occupied}");
-        ws.add_area(0, "Stairs", "no-go", vec![[4.0, 4.0], [5.0, 4.0], [5.0, 5.0], [4.0, 5.0]]).unwrap();
+        ws.add_prism(0, "Stairs", "keep-in", vec![[4.0, 4.0], [5.0, 4.0], [5.0, 5.0], [4.0, 5.0]], 1.0, None, "user").unwrap();
         ws.add_named_location("Dock", &[1.0, 1.0], Some(0), Shown::ALL, None).unwrap();
-        assert_eq!(ws.session.annotations.areas[0].kind, "no-go");
+        assert_eq!(ws.session.annotations.prisms[0].kind, "keep-in");
         // already level with the floor at z = 0: levelling barely moves it
         ws.level().unwrap();
         let t = ws.session.transform;
         assert!(t.translation[2].abs() < 0.03 && t.rotation[3] > 0.9999, "{t:?}");
+    }
+
+    /// 6 x 4 m of floor rising from 0 to 1 m along x, with a wall at y = 0
+    fn ramp_map() -> (MapData, impl Fn(f32) -> f32) {
+        let at = |k: i32| (k as f32 + 0.5) * 0.05;
+        let floor = |x: f32| x / 6.0;
+        let snap = move |z: f32| at((z / 0.05).floor() as i32);
+        let mut points = Vec::new();
+        for i in 0..120 {
+            for j in 0..80 {
+                points.push([at(i), at(j), snap(floor(at(i)))]);
+            }
+            for k in 1..40 {
+                points.push([at(i), at(0), snap(floor(at(i))) + k as f32 * 0.05]);
+            }
+        }
+        let normals = voxels::normals(&points, 0.18);
+        let n = points.len();
+        (MapData { voxel_size: 0.05, points, normals, removed: vec![false; n], ..Default::default() }, floor)
+    }
+
+    #[test]
+    fn a_zone_drawn_from_the_top_holds_a_ramp_whole() {
+        let (map, floor) = ramp_map();
+        let floor_points: Vec<[f32; 3]> = map.points.iter().filter(|p| p[1] > 0.1).copied().collect();
+        let mut ws = Workspace::new(Session { stage: "map".into(), ..Default::default() }, Some(map));
+        ws.generate_plans(true, None, PlanOptions::default()).unwrap();
+        // the whole ramp, from its foot (x = 0.1) to its top (x = 5.9), 0.5 m tall over its highest floor
+        let polygon = vec![[0.1, 0.5], [5.9, 0.5], [5.9, 3.5], [0.1, 3.5]];
+        let id = ws.add_prism(0, "ramp", "no-go", polygon.clone(), 0.5, None, "user").unwrap();
+        let zone = ws.session.annotations.prisms.iter().find(|p| p.id == id).unwrap().clone();
+        let top = zone.base + zone.height;
+        assert!(zone.base <= 0.05, "base {} (the ramp's foot is at {})", zone.base, floor(0.1));
+        assert!(top >= 1.45, "top {top} (the ramp's top is at {})", floor(5.9));
+        let inside: Vec<&[f32; 3]> = floor_points.iter().filter(|p| mapping::floor::inside_polygon([p[0], p[1]], &polygon)).collect();
+        assert!(inside.len() > 5000, "{}", inside.len());
+        for p in inside {
+            assert!(p[2] >= zone.base - 0.03 && p[2] <= top, "{p:?} outside {}..{top}", zone.base);
+        }
+        // moving its corners onto the low half refits it to the floor there, keeping 0.5 m over the highest
+        let low_half = vec![[0.1, 0.5], [3.0, 0.5], [3.0, 3.5], [0.1, 3.5]];
+        ws.update_annotation(&id, Some(&serde_json::json!({ "polygon": low_half }))).unwrap();
+        let moved = ws.session.annotations.prisms.iter().find(|p| p.id == id).unwrap().clone();
+        assert!(moved.base <= 0.05 && (moved.base + moved.height - (floor(3.0) + 0.5)).abs() < 0.1, "{moved:?}");
+        assert_eq!(moved.kind, "no-go");
+    }
+
+    #[test]
+    fn old_areas_become_zones_of_their_kind() {
+        let (map, _) = ramp_map();
+        let area = crate::session::Area { id: "area-1".into(), floor: 0, name: "Stairs".into(), kind: "no-go".into(), polygon: vec![[1.0, 1.0], [5.0, 1.0], [5.0, 3.0], [1.0, 3.0]] };
+        let session: Session = serde_json::from_value(serde_json::json!({ "stage": "map", "annotations": { "floors": [{ "index": 0, "name": "F1", "z": 0.0 }], "areas": [area] } })).unwrap();
+        let ws = Workspace::new(session, Some(map));
+        let annotations = &ws.session.annotations;
+        assert!(annotations.areas.is_empty());
+        let zone = &annotations.prisms[0];
+        assert_eq!((zone.id.as_str(), zone.label.as_str(), zone.kind.as_str()), ("area-1", "Stairs", "no-go"));
+        assert!(zone.base < 1.0 / 6.0 + 0.05 && zone.base + zone.height > 5.0 / 6.0 + 1.9, "{zone:?}");
+        assert!(!serde_json::to_string(&ws.session).unwrap().contains("\"areas\""), "areas are never written again");
     }
 }

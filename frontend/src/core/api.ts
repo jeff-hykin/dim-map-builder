@@ -76,19 +76,14 @@ export interface NamedLocation {
     yaw?: number | null
 }
 
-export interface Area {
-    id: string
-    floor: number
-    name: string
-    kind: string
-    polygon: [number, number][]
-}
-
-/** a polygon drawn on a storey, extruded up from `base` by `height` (a box that follows the room's shape) */
+/** a zone: a polygon drawn on a storey, standing from `base` (the lowest floor inside it) up by `height` (to the
+ * height asked for over the highest floor inside it), so a ramp under it is inside it whole */
 export interface PrismAnnotation {
     id: string
     label: string
     floor: number
+    /** "no-go": navigation stays out; "keep-in": navigation stays inside */
+    kind: string
     polygon: [number, number][]
     base: number
     height: number
@@ -123,7 +118,6 @@ export interface Annotations {
     planes: PlaneAnnotation[]
     points: PointAnnotation[]
     floors: Floor[]
-    areas: Area[]
     prisms: PrismAnnotation[]
     views: SavedView[]
     slice?: Slice | null
@@ -156,7 +150,7 @@ export interface Progress {
 export interface Job {
     id: number
     session: string
-    kind: "open" | "read" | "build" | "preview" | "save" | "tags" | "tf" | "globalMap" | "premap" | "recordedMap"
+    kind: "open" | "read" | "build" | "preview" | "save" | "tags" | "tf" | "globalMap" | "colors" | "premap" | "recordedMap"
     state: "running" | "done" | "failed" | "cancelled"
     progress: Progress | null
     fraction: number
@@ -442,6 +436,14 @@ export interface GenerateStatus {
         defaults: Record<string, any>
         rrdStreams: { name: string; enabled: boolean; hz: number }[]
     }
+    /** camera colors on the map's voxels, after loop closure */
+    colors: {
+        /** the color camera the step would use (one with CameraInfo), null when the recording has none */
+        camera: string | null
+        stale: boolean
+        record: { at: number; options: Record<string, any>; report: { cameraStream: string; cameraFrame: string; worldFrame: string; frames: number; skipped: number; colored: number; voxels: number }; tfAt: number | null } | null
+        defaults: Record<string, any>
+    }
     /** step 4: the GSC premap (keyframes, pose graph, scan context, landmarks under the map's name) */
     premap: {
         present: boolean
@@ -466,6 +468,14 @@ export const api = {
             throw new Error(`map: ${response.status}`)
         }
         return new Float32Array(await response.arrayBuffer())
+    },
+    /** RGBA per voxel of points() (camera colors; alpha 0 = no frame saw it), empty when the map has none */
+    colors: async (id: string): Promise<Uint8Array> => {
+        const response = await fetch(here(`api/sessions/${id}/colors.bin`))
+        if (!response.ok) {
+            throw new Error(`map colors: ${response.status}`)
+        }
+        return new Uint8Array(await response.arrayBuffer())
     },
     paths: (id: string) => call<{ raw?: number[][]; corrected?: number[][]; loops?: number[][][] }>(`api/sessions/${id}/paths`),
     /** null while the preview is still being made (a job is running for it) */
@@ -507,6 +517,7 @@ export const api = {
     generateTags: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/tags`, json(options)),
     generateTf: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/tf`, json(options)),
     generateGlobal: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/global-map`, json(options)),
+    generateColors: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/colors`, json(options)),
     generatePremap: (id: string, options: Record<string, unknown>) => call<{ job: Job }>(`api/sessions/${id}/generate/premap`, json(options)),
     useRecordedMap: (id: string, options: { stream?: string; voxelSize?: number } = {}) => call<{ job: Job }>(`api/sessions/${id}/generate/recorded-map`, json(options)),
     op: (id: string, op: string, region: Region, params: Record<string, unknown> = {}, preview = false) =>
