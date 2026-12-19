@@ -594,17 +594,13 @@ mod tests {
         }
     }
 
-    /// A rectangular loop around the room's middle, twice round, the odometry drifting in yaw; the tag on a wall near
-    /// the start is seen on the first lap and again on the second, so the tags are the start, and the ICP refinement
-    /// pulls the second lap onto the first.
-    #[test]
-    fn a_revisited_tag_and_icp_close_a_drifting_loop() {
+    /// Two laps of a rectangle around the room's middle at 0.5 m/s (a lap takes longer than the revisit gap): the
+    /// true poses, and scans of the room placed by odometry drifting in yaw.
+    fn drifting_walk() -> (Vec<(f64, Iso)>, Vec<(f64, Iso)>, Vec<(f64, Iso, Vec<[f32; 3]>)>) {
         let world = room();
         let corners: [[f64; 2]; 4] = [[3.0, 2.0], [13.0, 2.0], [13.0, 10.0], [3.0, 10.0]];
         let mut truth = Vec::new();
-        // slow enough that a lap (36 m) takes longer than the revisit gap
-        let speed = 0.5;
-        let rate = 10.0;
+        let (speed, rate) = (0.5, 10.0);
         let mut t = 0.0;
         for _lap in 0..2 {
             for leg in 0..4 {
@@ -619,14 +615,13 @@ mod tests {
                 }
             }
         }
-        // odometry: the true steps with a yaw bias per step
         let bias = Iso::from_parts(Translation3::identity(), UnitQuaternion::from_euler_angles(0.0, 0.0, 0.0003));
         let mut odometry = vec![truth[0]];
         for k in 1..truth.len() {
             let last = *odometry.last().unwrap();
             odometry.push((truth[k].0, last.1 * (truth[k - 1].1.inverse() * truth[k].1) * bias));
         }
-        let scans: Vec<(f64, Iso, Vec<[f32; 3]>)> = truth
+        let scans = truth
             .iter()
             .zip(&odometry)
             .step_by(4)
@@ -641,6 +636,37 @@ mod tests {
                 (*ts, *raw, local)
             })
             .collect();
+        (truth, odometry, scans)
+    }
+
+    fn worst_error(keyframes: &[Keyframe], truth: &[(f64, Iso)]) -> f64 {
+        keyframes
+            .iter()
+            .map(|k| {
+                let true_pose = truth[truth.partition_point(|(t, _)| *t < k.ts - 1e-9).min(truth.len() - 1)].1;
+                (k.corrected.translation.vector - true_pose.translation.vector).norm()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Without tags the start is GSC (in process), and the refinement still closes the drifting loop.
+    #[test]
+    fn without_tags_gsc_starts_and_icp_closes_a_drifting_loop() {
+        let (truth, odometry, scans) = drifting_walk();
+        let end_error_before = (odometry.last().unwrap().1.translation.vector - truth.last().unwrap().1.translation.vector).norm();
+        let mut source = Synthetic { scans };
+        let outcome = close_loops(&mut source, &[], &CorrectOptions::default(), &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(outcome.start.kind, StartKind::Gsc, "{:?}", outcome.start);
+        assert!(outcome.report.notes.iter().any(|n| n.starts_with("GSC: ")), "{:?}", outcome.report.notes);
+        let worst = worst_error(&outcome.keyframes, &truth);
+        assert!(end_error_before > 1.0 && worst < end_error_before / 4.0, "end error before {end_error_before:.2} m, worst corrected {worst:.2} m; {:?}", outcome.report.notes);
+    }
+
+    /// The tag on a wall near the start is seen on the first lap and again on the second, so the tags are the start,
+    /// and the ICP refinement pulls the second lap onto the first.
+    #[test]
+    fn a_revisited_tag_and_icp_close_a_drifting_loop() {
+        let (truth, odometry, scans) = drifting_walk();
         let end_error_before = (odometry.last().unwrap().1.translation.vector - truth.last().unwrap().1.translation.vector).norm();
         // a tag at (3, 0, 1.2) on the south wall, facing the start; glimpsed whenever the rig is near the first corner
         let tag_world = Iso::from_parts(Translation3::new(3.5, 0.0, 1.2), UnitQuaternion::from_euler_angles(-std::f64::consts::FRAC_PI_2, 0.0, 0.0));
@@ -663,15 +689,7 @@ mod tests {
         assert_eq!(outcome.start.kind, StartKind::Tags, "{:?}", outcome.start);
         assert!(outcome.report.tag_factors > 2);
         assert!(outcome.closures.iter().any(|c| c.from == "icp"), "{:?}", outcome.report.notes);
-        // every corrected keyframe near its true pose (the anchor is the first, which odometry has right)
-        let worst = outcome
-            .keyframes
-            .iter()
-            .map(|k| {
-                let true_pose = truth[truth.partition_point(|(t, _)| *t < k.ts - 1e-9).min(truth.len() - 1)].1;
-                (k.corrected.translation.vector - true_pose.translation.vector).norm()
-            })
-            .fold(0.0, f64::max);
+        let worst = worst_error(&outcome.keyframes, &truth);
         assert!(end_error_before > 1.0 && worst < end_error_before / 4.0, "end error before {end_error_before:.2} m, worst corrected {worst:.2} m; {:?}", outcome.report.notes);
     }
 }
