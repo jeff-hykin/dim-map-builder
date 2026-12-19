@@ -115,6 +115,8 @@ pub struct Outcome {
     /// the start's poses at the keyframes (before the refinement)
     pub start_poses: Vec<Iso>,
     pub closures: Vec<ClosureRecord>,
+    /// every ICP pair registered, accepted or not (icp_stitch's --log-pairs)
+    pub tried: Vec<ClosureRecord>,
     pub report: SolveReport,
 }
 
@@ -373,6 +375,7 @@ pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], seams: &
     report.icp_candidates = all_candidates;
     report.icp_pairs = pairs.len();
     let mut accepted = 0;
+    let mut tried = Vec::new();
     if !pairs.is_empty() {
         let involved: HashSet<usize> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
         let mut builder = stitch::SubmapBuilder::new(&times, &raw, &involved, options.stitch.submap_half_s);
@@ -426,7 +429,7 @@ pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], seams: &
         report.tag_spread_corrected = spread(&placed_glimpses, &|ts, world| crate::correct::correction_at(&keyframes, ts) * world);
     }
     progress(stage("Closing loops: solving", 2, 1, 1, format!("largest correction {:.2} m", report.max_shift_m)));
-    Ok(Outcome { keyframes, start, start_poses, closures, report })
+    Ok(Outcome { keyframes, start, start_poses, closures, tried, report })
 }
 
 /// icp_stitch's ICP closure noise: rotation and translation variances, made robust by the caller (Huber).
