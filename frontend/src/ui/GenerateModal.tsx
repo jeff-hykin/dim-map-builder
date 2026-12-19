@@ -1,8 +1,10 @@
 // Generate: the corrected map, or any of the steps that make it, each written into the recording in place.
 // 0. odometry with dimSLAM, for a lidar + IMU that nothing moves yet (odom → the lidar's tree on the tf, deskewed
-// scans), 1. fiducial markers from images, AprilTag or ArUco (raw_april_tags, april_tags), 2. a corrected tf tree (loop
-// closure, with the tags, written as the edge above the odometry: world → odom), 3. the global map (through the
-// corrected tf, ray traced, decimated: map_cloud + a .pc2.lcm beside the recording, optionally an .rrd).
+// scans), 1. fiducial markers from images, AprilTag or ArUco (raw_april_tags, april_tags), 2. the global map (ray traced,
+// decimated: map_cloud + a .pc2.lcm beside the recording, optionally an .rrd; camera colors and a GSC premap are its
+// settings), 3. loop closure (a corrected tf tree, with the tags, written as the edge above the odometry: world →
+// odom), listed after the map it corrects but run before it, since the map is built through it. Unchecked, the map is
+// built straight from the odometry, with no loop closure at all.
 // Each step is collapsed to its title and a checkbox: Generate runs the checked ones (the server runs an earlier one
 // a later one needs first). Fiducials only feed the tf correction, so they go with it; nothing can be corrected
 // before dimSLAM places the scans. The defaults work for most recordings: press "Generate corrected map".
@@ -193,10 +195,10 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     const [includeOdometry, setIncludeOdometry] = useState<boolean | null>(null)
     const [includeGlobal, setIncludeGlobal] = useState(true)
     const [colorOptions, setColorOptions] = useState<Options | null>(null)
-    /** camera colors: checked by default when the recording has a color camera (null = that default) */
+    /** the global map's camera colors: on by default when the recording has a color camera (null = that default) */
     const [includeColors, setIncludeColors] = useState<boolean | null>(null)
     const [premapOptions, setPremapOptions] = useState<Options | null>(null)
-    /** step 4, the GSC premap: opt-in; after the map when both are checked */
+    /** the global map's GSC premap: opt-in, written after the map */
     const [includePremap, setIncludePremap] = useState(false)
     /** a press that would replace the current map, waiting for a yes: Generate's, or the recorded map's */
     const [confirming, setConfirming] = useState<"generate" | "recorded" | null>(null)
@@ -283,10 +285,11 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     const withOdometry = odometryNeeded && (includeOdometry ?? true)
     const withTags = !!tfOptions?.useTags
     const withTf = globalOptions ? !!globalOptions.useCorrectedTf : true
-    // the premap is placed by the corrected tf: without it there's nothing to place it with
-    const withPremap = includePremap && withTf
-    // camera colors are projected after loop closure: through the corrected tf only
-    const withColors = (includeColors ?? !!status?.colors.camera) && withTf && !!status?.colors.camera
+    // the premap and camera colors are settings of the global map; the premap is placed by the corrected tf, so it
+    // needs loop closure
+    const withPremap = includeGlobal && includePremap && withTf
+    // camera colors: through the corrected tf when loop closure runs, else through the recording's own tf
+    const withColors = includeGlobal && (includeColors ?? true) && !!status?.colors.camera
     // nothing can be corrected before dimSLAM places the scans; fiducials only feed the correction
     const includeOdometryStep = (included: boolean) => {
         setIncludeOdometry(included)
@@ -324,20 +327,18 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
             return
         }
         setConfirming(null)
-        run(api.generateGlobal(session.id, { ...globalOptions, useCorrectedTf: withTf, tf: tfRequest(), tags: tagOptions, premap: withPremap ? premapOptions : null, colors: withColors ? colorOptions : null, estimateOdometry: withOdometry }))
+        // without loop closure the map is built straight from the odometry: no loop closure of its own either
+        const build = withTf ? globalOptions?.build : { ...globalOptions?.build, loopClosure: false }
+        run(api.generateGlobal(session.id, { ...globalOptions, build, useCorrectedTf: withTf, tf: tfRequest(), tags: tagOptions, premap: withPremap ? premapOptions : null, colors: withColors ? colorOptions : null, estimateOdometry: withOdometry }))
     }
     const runColors = () => run(api.generateColors(session.id, { ...colorOptions, global: { ...globalOptions, useCorrectedTf: true, tf: tfRequest(), tags: tagOptions } }))
     const runPremap = () => run(api.generatePremap(session.id, { ...premapOptions, tf: tfRequest() }))
-    // Generate: the last checked step, which runs the checked ones before it first (the global map runs the premap
-    // after it)
-    const nothingChecked = !includeGlobal && !withColors && !withPremap && !withTf && !withTags && !withOdometry
+    // Generate: the last checked step, which runs the checked ones before it first (the global map runs loop closure
+    // before it, and its camera colors and premap with it)
+    const nothingChecked = !includeGlobal && !withTf && !withTags && !withOdometry
     const generate = () => {
         if (includeGlobal) {
             runGlobal()
-        } else if (withColors) {
-            runColors()
-        } else if (withPremap) {
-            runPremap()
         } else if (withTf) {
             runTf()
         } else if (withTags) {
@@ -495,7 +496,91 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                             </Panel>
                         </StepCard>
 
-                        <StepCard step="tf" title="Add corrected tf" included={withTf} onInclude={includeTf} status={tfStatus} running={running} disabled={!cloud || (cloud.isRoot && !tfOptions.sensorFrame) || (!edge && !withOdometry)} run={runTf}>
+                        <StepCard step="globalMap" title="Global map" included={includeGlobal} onInclude={setIncludeGlobal} status={globalStatus} running={running} run={runGlobal} runLabel={built ? "Run this step…" : "Run this step"}>
+                            <Text small muted>
+                                {withTf ? (status.tf.corrected ? "Through the corrected tf (loop closure)." : "Through the corrected tf: loop closure runs first.") : "Straight from the recording's own odometry, no loop closure (check Loop closure to correct it)."}
+                            </Text>
+                            <Checkbox value={globalOptions.build.rayTracing} onChange={(rayTracing: boolean) => setGlobal({ build: { ...globalOptions.build, rayTracing } })} data-option="rayTracing" label="ray tracing (free space clears what moved)" />
+                            <Field inline label="voxel size">
+                                <Row>
+                                    <Slider min={0.02} max={0.2} step={0.01} value={globalOptions.build.voxelSize} showValue={false} onChange={(voxelSize: number) => setGlobal({ build: { ...globalOptions.build, voxelSize } })} style={{ width: 160 }} />
+                                    <NumberInput size="sm" min={0.01} max={0.5} step={0.01} unit="m" value={globalOptions.build.voxelSize} onChange={(voxelSize: number) => setGlobal({ build: { ...globalOptions.build, voxelSize } })} data-option="voxelSize" style={{ width: 90 }} />
+                                </Row>
+                            </Field>
+                            <Row wrap gap={16}>
+                                <Field inline label="final decimation" title="m; the saved map is thinned to one point per voxel this size (0 = the voxel size)">
+                                    <NumberInput size="sm" step={0.01} unit="m" value={globalOptions.decimation.voxel} onChange={(voxel: number) => setGlobal({ decimation: { ...globalOptions.decimation, voxel } })} data-option="decimationVoxel" style={{ width: 90 }} />
+                                </Field>
+                                <Checkbox value={globalOptions.decimation.removeOutliers} onChange={(removeOutliers: boolean) => setGlobal({ decimation: { ...globalOptions.decimation, removeOutliers } })} data-option="removeOutliers" label="remove stray points" />
+                            </Row>
+                            <Checkbox value={globalOptions.rrd.enabled} onChange={(enabled: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, enabled } })} data-option="rrd" label="also write an .rrd (rerun) beside the recording" />
+                            {globalOptions.rrd.enabled && (
+                                <Column gap={4} data-rrd-streams>
+                                    <Row wrap gap={16}>
+                                        <Checkbox value={globalOptions.rrd.map} onChange={(map: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, map } })} label="the map" />
+                                        <Checkbox value={globalOptions.rrd.tags} onChange={(tags: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, tags } })} label="AprilTags" />
+                                        <Checkbox value={globalOptions.rrd.trajectory} onChange={(trajectory: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, trajectory } })} label="paths" />
+                                    </Row>
+                                    {(globalOptions.rrd.streams as { name: string; enabled: boolean; hz: number }[]).map((stream, index) => (
+                                        <Row key={stream.name} gap={8}>
+                                            <Checkbox value={stream.enabled} data-rrd-stream={stream.name} label={stream.name}
+                                                onChange={(enabled: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, streams: globalOptions.rrd.streams.map((s: Options, i: number) => (i === index ? { ...s, enabled } : s)) } })} />
+                                            <NumberInput size="sm" step={0.5} unit="Hz" value={stream.hz} disabled={!stream.enabled} style={{ width: 90 }}
+                                                onChange={(hz: number) => setGlobal({ rrd: { ...globalOptions.rrd, streams: globalOptions.rrd.streams.map((s: Options, i: number) => (i === index ? { ...s, hz } : s)) } })} />
+                                        </Row>
+                                    ))}
+                                </Column>
+                            )}
+                            <Panel collapsible defaultOpen={false} title="Advanced · ray tracer, decimation, build" data-advanced="globalMap">
+                                <Heading level={3}>Ray tracer</Heading>
+                                <Fields group={globalOptions.build.ray} disabled={!globalOptions.build.rayTracing} onChange={(patch) => setGlobal({ build: { ...globalOptions.build, ray: { ...globalOptions.build.ray, ...patch } } })} />
+                                <Heading level={3}>Stray points</Heading>
+                                <Fields group={globalOptions.decimation} only={["neighbors", "stdRatio"]} disabled={!globalOptions.decimation.removeOutliers} onChange={(patch) => setGlobal({ decimation: { ...globalOptions.decimation, ...patch } })} />
+                                <Heading level={3}>Build</Heading>
+                                <Fields group={globalOptions.build} only={["every", "maxRange", "tfTolerance"]} onChange={(patch) => setGlobal({ build: { ...globalOptions.build, ...patch } })} />
+                            </Panel>
+                            <Checkbox value={withColors} disabled={!status.colors.camera} onChange={(included: boolean) => setIncludeColors(included)} data-include="colors" label="camera colors" />
+                            <Column gap={6} style={{ paddingLeft: 24 }} data-step="colors">
+                                <Row justify="space-between" wrap gap={8}>
+                                    <Text small muted data-step-status>{colorsStatus}</Text>
+                                    <Button size="sm" disabled={running || !status.colors.camera} onClick={runColors} data-action="run-colors">Color the current map only</Button>
+                                </Row>
+                                {withColors && (
+                                    <>
+                                        <Text small muted>
+                                            Every Nth frame of the color camera projected onto the voxels {withTf ? "after loop closure (each frame placed through the corrected tf)" : "through the recording's own tf (they smear where it drifted: check Loop closure to place them through the corrected one)"}; a voxel behind a nearer surface takes nothing from that frame, and each voxel's color is the average of the frames that saw it. Shown under Clean up → colors → camera colors.
+                                        </Text>
+                                        <Fields group={colorOptions} onChange={setColors} only={["cameraStream", "every", "maxRange"]} />
+                                    </>
+                                )}
+                            </Column>
+                            <Checkbox value={withPremap} onChange={(included: boolean) => {
+                                setIncludePremap(included)
+                                if (included) {
+                                    includeTf(true)
+                                }
+                            }} data-include="premap" label="GSC premap (to relocalize on)" />
+                            <Column gap={6} style={{ paddingLeft: 24 }} data-step="premap">
+                                <Row justify="space-between" wrap gap={8}>
+                                    <Text small muted data-step-status>{premapStatus}</Text>
+                                    <Button size="sm" disabled={running} onClick={runPremap} data-action="run-premap">Write the premap only</Button>
+                                </Row>
+                                {withPremap && (
+                                    <>
+                                        <Text small muted>
+                                            What GSC needs to relocalize on this map and keep solving it: its keyframes over one lidar and its odometry (GSC's own rules), each at its corrected pose, their pose graph (odometry and loop edges), GSC's Scan Context per keyframe and the AprilTags as landmarks. It needs loop closure (checking it checks Loop closure).
+                                        </Text>
+                                        <Fields group={premapOptions} onChange={setPremap} only={["cloudStream", "odometryStream"]} />
+                                        <Panel collapsible defaultOpen={false} title="Advanced · keyframes (GSC's defaults)" data-advanced="premap">
+                                            <Fields group={premapOptions} onChange={setPremap} only={["keyframeDistanceM", "keyframeRotationDeg", "aggregatePoints", "voxelM"]} />
+                                            <Checkbox value={premapOptions.dropReseenPoints} onChange={(dropReseenPoints: boolean) => setPremap({ dropReseenPoints })} data-option="dropReseenPoints" label="leave out points the scan before re-sent (GSC)" />
+                                        </Panel>
+                                    </>
+                                )}
+                            </Column>
+                        </StepCard>
+
+                        <StepCard step="tf" title="Loop closure" included={withTf} onInclude={includeTf} status={tfStatus} running={running} disabled={!cloud || (cloud.isRoot && !tfOptions.sensorFrame) || (!edge && !withOdometry)} run={runTf}>
                             {status.tf.planProblem && !cloud && <Alert tone="warn" title="Nothing to correct yet.">{status.tf.planProblem}</Alert>}
                             <Text small muted>
                                 {withTags ? (status.tags.raw > 0 ? "With the fiducials." : "With the fiducials (Add april tags runs first: the recording has none yet).") : status.tags.problem ? "No fiducials here: no camera intrinsics." : "Without fiducials (check Add april tags to use them)."}
@@ -558,81 +643,6 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                             </Panel>
                         </StepCard>
 
-                        <StepCard step="globalMap" title="Global map" included={includeGlobal} onInclude={setIncludeGlobal} status={globalStatus} running={running} run={runGlobal} runLabel={built ? "Run this step…" : "Run this step"}>
-                            <Text small muted>
-                                {withTf ? (status.tf.corrected ? "Through the corrected tf." : "Through the corrected tf (Add corrected tf runs first: the recording has none yet).") : "Through the recording's own tf (check Add corrected tf to correct it first)."}
-                            </Text>
-                            <Checkbox value={globalOptions.build.rayTracing} onChange={(rayTracing: boolean) => setGlobal({ build: { ...globalOptions.build, rayTracing } })} data-option="rayTracing" label="ray tracing (free space clears what moved)" />
-                            <Field inline label="voxel size">
-                                <Row>
-                                    <Slider min={0.02} max={0.2} step={0.01} value={globalOptions.build.voxelSize} showValue={false} onChange={(voxelSize: number) => setGlobal({ build: { ...globalOptions.build, voxelSize } })} style={{ width: 160 }} />
-                                    <NumberInput size="sm" min={0.01} max={0.5} step={0.01} unit="m" value={globalOptions.build.voxelSize} onChange={(voxelSize: number) => setGlobal({ build: { ...globalOptions.build, voxelSize } })} data-option="voxelSize" style={{ width: 90 }} />
-                                </Row>
-                            </Field>
-                            <Row wrap gap={16}>
-                                <Field inline label="final decimation" title="m; the saved map is thinned to one point per voxel this size (0 = the voxel size)">
-                                    <NumberInput size="sm" step={0.01} unit="m" value={globalOptions.decimation.voxel} onChange={(voxel: number) => setGlobal({ decimation: { ...globalOptions.decimation, voxel } })} data-option="decimationVoxel" style={{ width: 90 }} />
-                                </Field>
-                                <Checkbox value={globalOptions.decimation.removeOutliers} onChange={(removeOutliers: boolean) => setGlobal({ decimation: { ...globalOptions.decimation, removeOutliers } })} data-option="removeOutliers" label="remove stray points" />
-                            </Row>
-                            <Checkbox value={globalOptions.rrd.enabled} onChange={(enabled: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, enabled } })} data-option="rrd" label="also write an .rrd (rerun) beside the recording" />
-                            {globalOptions.rrd.enabled && (
-                                <Column gap={4} data-rrd-streams>
-                                    <Row wrap gap={16}>
-                                        <Checkbox value={globalOptions.rrd.map} onChange={(map: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, map } })} label="the map" />
-                                        <Checkbox value={globalOptions.rrd.tags} onChange={(tags: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, tags } })} label="AprilTags" />
-                                        <Checkbox value={globalOptions.rrd.trajectory} onChange={(trajectory: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, trajectory } })} label="paths" />
-                                    </Row>
-                                    {(globalOptions.rrd.streams as { name: string; enabled: boolean; hz: number }[]).map((stream, index) => (
-                                        <Row key={stream.name} gap={8}>
-                                            <Checkbox value={stream.enabled} data-rrd-stream={stream.name} label={stream.name}
-                                                onChange={(enabled: boolean) => setGlobal({ rrd: { ...globalOptions.rrd, streams: globalOptions.rrd.streams.map((s: Options, i: number) => (i === index ? { ...s, enabled } : s)) } })} />
-                                            <NumberInput size="sm" step={0.5} unit="Hz" value={stream.hz} disabled={!stream.enabled} style={{ width: 90 }}
-                                                onChange={(hz: number) => setGlobal({ rrd: { ...globalOptions.rrd, streams: globalOptions.rrd.streams.map((s: Options, i: number) => (i === index ? { ...s, hz } : s)) } })} />
-                                        </Row>
-                                    ))}
-                                </Column>
-                            )}
-                            <Panel collapsible defaultOpen={false} title="Advanced · ray tracer, decimation, build" data-advanced="globalMap">
-                                <Heading level={3}>Ray tracer</Heading>
-                                <Fields group={globalOptions.build.ray} disabled={!globalOptions.build.rayTracing} onChange={(patch) => setGlobal({ build: { ...globalOptions.build, ray: { ...globalOptions.build.ray, ...patch } } })} />
-                                <Heading level={3}>Stray points</Heading>
-                                <Fields group={globalOptions.decimation} only={["neighbors", "stdRatio"]} disabled={!globalOptions.decimation.removeOutliers} onChange={(patch) => setGlobal({ decimation: { ...globalOptions.decimation, ...patch } })} />
-                                <Heading level={3}>Build</Heading>
-                                <Fields group={globalOptions.build} only={["every", "maxRange", "tfTolerance"]} onChange={(patch) => setGlobal({ build: { ...globalOptions.build, ...patch } })} />
-                                {!globalOptions.useCorrectedTf && (
-                                    <Checkbox value={globalOptions.build.loopClosure} onChange={(loopClosure: boolean) => setGlobal({ build: { ...globalOptions.build, loopClosure } })} label="without the corrected tf: close loops while building (the classic Generate)" />
-                                )}
-                            </Panel>
-                        </StepCard>
-
-                        <StepCard step="colors" title="Camera colors" included={withColors} onInclude={(included: boolean) => {
-                            setIncludeColors(included)
-                            if (included) {
-                                includeTf(true)
-                            }
-                        }} includeDisabled={!status.colors.camera} status={colorsStatus} running={running} disabled={!status.colors.camera} run={runColors}>
-                            <Text small muted>
-                                Every Nth frame of the color camera projected onto the map's voxels, after loop closure (each frame placed through the corrected tf); a voxel behind a nearer surface takes nothing from that frame, and each voxel's color is the average of the frames that saw it. The global map is written with them, and the 3D view shows them under Clean up → colors → camera colors.
-                            </Text>
-                            <Fields group={colorOptions} onChange={setColors} only={["cameraStream", "every", "maxRange"]} />
-                        </StepCard>
-
-                        <StepCard step="premap" title="GSC premap (to relocalize on)" included={withPremap} onInclude={(included: boolean) => {
-                            setIncludePremap(included)
-                            if (included) {
-                                includeTf(true)
-                            }
-                        }} status={premapStatus} running={running} run={runPremap}>
-                            <Text small muted>
-                                What GSC needs to relocalize on this map and keep solving it: its keyframes over one lidar and its odometry (GSC's own rules), each at its corrected pose, their pose graph (odometry and loop edges), GSC's Scan Context per keyframe and the AprilTags as landmarks. {status.tf.corrected ? "Through the corrected tf." : "Add corrected tf runs first: the recording has none yet."}
-                            </Text>
-                            <Fields group={premapOptions} onChange={setPremap} only={["cloudStream", "odometryStream"]} />
-                            <Panel collapsible defaultOpen={false} title="Advanced · keyframes (GSC's defaults)" data-advanced="premap">
-                                <Fields group={premapOptions} onChange={setPremap} only={["keyframeDistanceM", "keyframeRotationDeg", "aggregatePoints", "voxelM"]} />
-                                <Checkbox value={premapOptions.dropReseenPoints} onChange={(dropReseenPoints: boolean) => setPremap({ dropReseenPoints })} data-option="dropReseenPoints" label="leave out points the scan before re-sent (GSC)" />
-                            </Panel>
-                        </StepCard>
                     </>
                 )}
                 </Column>

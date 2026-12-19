@@ -383,17 +383,15 @@ pub fn run_global(data_dir: &Path, path: &Path, map: &str, options: &GlobalOptio
         let input = mapping::rrd::RrdInput { recording: &recording, tree: &tree, world: &result.world_frame, map: &decimated, raw_path: &result.raw_path, corrected_path: &result.corrected_path, tags: tag_data };
         rrd_path = Some(mapping::rrd::write(path, &input, &options.rrd, &mut |p| rrd_share.send(p), cancel)?.display().to_string());
     }
-    // camera colors, only through the corrected tf: placed by raw odometry they'd smear wherever it drifted
+    // camera colors through the tf the map was built through: the corrected one after loop closure, else the
+    // recording's own (they smear wherever its odometry drifted)
     let mut colored = None;
     if let Some(color_options) = &options.colors {
-        if !options.use_corrected_tf {
-            bail!("camera colors need the corrected tf (useCorrectedTf): they are projected after loop closure");
-        }
         let color_share = share.part(0.95, 0.98, &[]);
         let tree = mapping::frames::tf_tree(&recording)?;
         let (colors, report) = mapping::colors::colorize(&recording, &tree, &result.world_frame, &result.points, result.voxel_size, color_options, &mut |p| color_share.send(p), cancel)?;
         notes.push(color_note(&report));
-        let record = ColorsRecord { at: now_seconds(), options: color_options.clone(), report, tf_at: state.tf.as_ref().map(|t| t.at) };
+        let record = ColorsRecord { at: now_seconds(), options: color_options.clone(), report, tf_at: if options.use_corrected_tf { state.tf.as_ref().map(|t| t.at) } else { None } };
         colored = Some((colors, record));
     }
     let start = recording.time_range()?.map_or(0.0, |r| r.0);
