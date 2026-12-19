@@ -127,6 +127,8 @@ pub struct CorrectOptions {
     pub gates: GlimpseGates,
     /// the pipeline starts from the tags when one is seen again at least this long (s) after it was left
     pub tag_revisit_gap_s: f64,
+    /// loops placed by hand (TEMP; the pipeline only): empty by default
+    pub manual_edges: Vec<crate::loop_closure::ManualEdge>,
     pub quality: Quality,
     /// keyframe every (m) / (°)
     pub keyframe_translation_m: f64,
@@ -152,6 +154,7 @@ impl Default for CorrectOptions {
             exclude_tags: Vec::new(),
             gates: GlimpseGates::default(),
             tag_revisit_gap_s: 60.0,
+            manual_edges: Vec::new(),
             quality: Quality::Pipeline,
             keyframe_translation_m: 0.5,
             keyframe_rotation_deg: 10.0,

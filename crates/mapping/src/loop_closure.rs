@@ -363,6 +363,11 @@ pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], seams: &
             start
         }
     };
+    let start_poses = if options.manual_edges.is_empty() {
+        start_poses
+    } else {
+        add_manual_edges(scans, &mut graph, &trajectory, &times, &raw, &start_poses, options, &mut report, cancel)?
+    };
     let start_shift = start_poses.iter().zip(&raw).map(|(s, r)| (s * r.inverse()).translation.vector.norm()).fold(0.0, f64::max);
     report.notes.push(format!("the start moved keyframes by up to {start_shift:.2} m"));
     if cancel.load(Ordering::Relaxed) {
@@ -430,6 +435,71 @@ pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], seams: &
     }
     progress(stage("Closing loops: solving", 2, 1, 1, format!("largest correction {:.2} m", report.max_shift_m)));
     Ok(Outcome { keyframes, start, start_poses, closures, tried, report })
+}
+
+/// A loop someone placed by hand (TEMP, for a place the automatic closures miss): between the keyframes nearest two
+/// times (s from the first scan), the second's pose in the first's frame given, or found by ICP of submaps `icp_half_s`
+/// wide from where the start puts them. It joins the graph as a plain (not robust) between factor before the ICP
+/// refinement, which then searches from the solution with it in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ManualEdge {
+    pub t_a_s: f64,
+    pub t_b_s: f64,
+    /// b in a's frame (sensor frames): x y z qx qy qz qw; None = ICP
+    pub pose: Option<[f64; 7]>,
+    pub icp_half_s: f64,
+    pub sigma_m: f64,
+    pub sigma_rad: f64,
+    pub note: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_manual_edges(scans: &mut dyn ScanSource, graph: &mut Graph, trajectory: &[(f64, Iso)], times: &[f64], raw: &[Iso], start: &[Iso], options: &CorrectOptions, report: &mut SolveReport, cancel: &AtomicBool) -> Result<Vec<Iso>> {
+    let t0 = trajectory.first().map_or(0.0, |p| p.0);
+    let ends: Vec<(usize, usize)> = options.manual_edges.iter().map(|e| (nearest(times, t0 + e.t_a_s), nearest(times, t0 + e.t_b_s))).collect();
+    // the ICP ones' submaps, each its own width
+    let mut builders: Vec<Option<(HashSet<usize>, stitch::SubmapBuilder)>> = Vec::new();
+    for (edge, (a, b)) in options.manual_edges.iter().zip(&ends) {
+        builders.push(edge.pose.is_none().then(|| {
+            let involved: HashSet<usize> = [*a, *b].into_iter().collect();
+            let builder = stitch::SubmapBuilder::new(times, raw, &involved, edge.icp_half_s);
+            (involved, builder)
+        }));
+    }
+    if builders.iter().any(Option::is_some) {
+        scans.for_each_scan(&mut |ts, pose, points| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!(Cancelled));
+            }
+            for (_, builder) in builders.iter_mut().flatten() {
+                builder.add(ts, pose, points);
+            }
+            Ok(())
+        })?;
+    }
+    for ((edge, (a, b)), builder) in options.manual_edges.iter().zip(&ends).zip(builders) {
+        let measured = match (edge.pose, builder) {
+            (Some(p), _) => crate::tf::iso([p[0], p[1], p[2]], [p[3], p[4], p[5], p[6]]),
+            (None, Some((_, builder))) => {
+                let submaps = builder.finish(options.stitch.icp_voxel_m);
+                let (Some(target), Some(source)) = (submaps.get(a), submaps.get(b)) else { bail!("manual edge {:.1} s / {:.1} s: no scans for its submaps", edge.t_a_s, edge.t_b_s) };
+                let guess = start[*a].inverse() * start[*b];
+                let result = stitch::icp_point_to_plane(&source.points, target, &guess, options.stitch.icp_max_corr_m, stitch::ICP_MAX_ITERATIONS);
+                report.notes.push(format!(
+                    "manual edge {:.1} s / {:.1} s ({}): ICP of ±{} s submaps, fitness {:.2}, RMSE {:.3} m, moved {:.2} m from the start",
+                    edge.t_a_s, edge.t_b_s, edge.note, edge.icp_half_s, result.fitness, result.inlier_rmse, (guess.inverse() * result.transform).translation.vector.norm()
+                ));
+                result.transform
+            }
+            (None, None) => unreachable!(),
+        };
+        let (r, t) = (edge.sigma_rad.max(1e-6).powi(2), edge.sigma_m.max(1e-6).powi(2));
+        graph.between(*a, *b, measured, diagonal([r, r, r, t, t, t]), None);
+    }
+    graph.optimize_sparse(options.stitch.lm_max_iterations.max(1), &|| cancel.load(Ordering::Relaxed));
+    report.notes.push(format!("{} manual edge(s) (TEMP) in the graph before the ICP refinement", options.manual_edges.len()));
+    Ok(graph.values[..raw.len()].to_vec())
 }
 
 /// icp_stitch's ICP closure noise: rotation and translation variances, made robust by the caller (Huber).
