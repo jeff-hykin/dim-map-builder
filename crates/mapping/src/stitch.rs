@@ -160,6 +160,20 @@ pub fn icp_point_to_plane(source: &[[f64; 3]], target: &Submap, initial: &Iso, m
     Registration { fitness, inlier_rmse: rmse, transform }
 }
 
+/// Coarse to fine: the reach of each ICP round as a multiple of the final one (`icp_max_corr_m`), the schedule the
+/// seam ICP uses (sim2 stitch_segments.py: 15, 5, 2 voxels of 0.3 m = 4.5, 1.5, 0.6 m). A start metres off (a loop
+/// the start did not close) is out of a single 0.6 m round's reach; the acceptance gate stays at the final reach.
+pub const COARSE_TO_FINE_REACH: [f64; 3] = [7.5, 2.5, 1.0];
+
+/// `icp_point_to_plane` at each reach of `COARSE_TO_FINE_REACH` × `max_corr`, each round from the last one's result.
+pub fn icp_coarse_to_fine(source: &[[f64; 3]], target: &Submap, initial: &Iso, max_corr: f64, max_iterations: usize) -> Registration {
+    let mut result = Registration { fitness: 0.0, inlier_rmse: 0.0, transform: *initial };
+    for reach in COARSE_TO_FINE_REACH {
+        result = icp_point_to_plane(source, target, &result.transform, max_corr * reach, max_iterations);
+    }
+    result
+}
+
 /// Open3D's default ICP iteration cap (`ICPConvergenceCriteria.max_iteration`).
 pub const ICP_MAX_ITERATIONS: usize = 30;
 /// icp_stitch's submap normals: KDTreeSearchParamHybrid(radius 0.5 m, 30 neighbours).
