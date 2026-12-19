@@ -77,6 +77,7 @@ const LABELS: Record<string, [string, string]> = {
     rotationWeightMPerRad: ["rotation weight", "m per radian"],
     neighbors: ["outlier neighbors", ""],
     stdRatio: ["outlier std ratio", ""],
+    cameraStream: ["camera", "empty = the first color camera with CameraInfo"],
     cloudStream: ["lidar GSC reads", "empty = the tf step's cloud"],
     odometryStream: ["odometry GSC reads", "empty = the Odometry whose child frame is the cloud's frame"],
     keyframeDistanceM: ["keyframe every (m)", "GSC: 0.5"],
