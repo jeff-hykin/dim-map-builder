@@ -209,35 +209,39 @@ pub fn candidate_pairs(positions: &[Vector3<f64>], times: &[f64], options: &Stit
     (all.len(), thin_pairs_by_path_section(&all, positions, options.closure_spacing))
 }
 
-/// Gathers each involved keyframe's submap points (in its own body frame, through the raw odometry): scans whose
-/// nearest keyframe is involved and within `submap_half_s` of it.
+/// Gathers each involved keyframe's submap points (in its own body frame, through the raw odometry): every scan within
+/// `submap_half_s` of the keyframe, as the parameter is documented (icp_stitch's Tuning: "accumulate scans within +/-
+/// this of a keyframe time into its submap"). icp_stitch's own build_submaps hands a scan only to its nearest keyframe,
+/// which with keyframes every 0.5 m leaves a walking rig's submap one or two scans and the parameter inert.
 pub struct SubmapBuilder<'a> {
     times: &'a [f64],
     raw: &'a [Iso],
-    involved: &'a HashSet<usize>,
+    involved: Vec<usize>,
     half_s: f64,
     pub chunks: HashMap<usize, Vec<[f64; 3]>>,
 }
 
 impl<'a> SubmapBuilder<'a> {
-    pub fn new(times: &'a [f64], raw: &'a [Iso], involved: &'a HashSet<usize>, half_s: f64) -> Self {
+    pub fn new(times: &'a [f64], raw: &'a [Iso], involved: &HashSet<usize>, half_s: f64) -> Self {
+        let mut involved: Vec<usize> = involved.iter().copied().collect();
+        involved.sort_by(|a, b| times[*a].total_cmp(&times[*b]));
         SubmapBuilder { times, raw, involved, half_s, chunks: HashMap::new() }
     }
 
     /// One scan: its time, raw pose (parent ← sensor) and points in the sensor frame.
     pub fn add(&mut self, ts: f64, pose: &Iso, points: &[[f32; 3]]) {
-        let index = self.times.partition_point(|t| *t < ts);
-        let nearest = [index.saturating_sub(1), index.min(self.times.len() - 1)].into_iter().min_by(|a, b| (self.times[*a] - ts).abs().total_cmp(&(self.times[*b] - ts).abs()));
-        let Some(keyframe) = nearest else { return };
-        if !self.involved.contains(&keyframe) || (self.times[keyframe] - ts).abs() > self.half_s {
-            return;
+        let from = self.involved.partition_point(|k| self.times[*k] < ts - self.half_s);
+        for &keyframe in &self.involved[from..] {
+            if self.times[keyframe] > ts + self.half_s {
+                break;
+            }
+            let into_body = self.raw[keyframe].inverse() * pose;
+            let chunk = self.chunks.entry(keyframe).or_default();
+            chunk.extend(points.iter().map(|p| {
+                let q = into_body * nalgebra::Point3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                [q.x, q.y, q.z]
+            }));
         }
-        let into_body = self.raw[keyframe].inverse() * pose;
-        let chunk = self.chunks.entry(keyframe).or_default();
-        chunk.extend(points.iter().map(|p| {
-            let q = into_body * nalgebra::Point3::new(p[0] as f64, p[1] as f64, p[2] as f64);
-            [q.x, q.y, q.z]
-        }));
     }
 
     pub fn finish(self, voxel: f64) -> HashMap<usize, Submap> {
@@ -282,6 +286,23 @@ mod tests {
         let result = icp_point_to_plane(&source, &target, &Iso::identity(), 0.6, ICP_MAX_ITERATIONS);
         assert!(result.fitness > 0.9 && result.inlier_rmse < 0.01, "{result:?}");
         assert!((result.transform.translation.vector - truth.translation.vector).norm() < 5e-3, "{result:?}");
+    }
+
+    /// every scan within the half window joins each involved keyframe's submap, not only its nearest keyframe's
+    #[test]
+    fn a_submap_takes_every_scan_within_its_window() {
+        let times = [0.0, 0.4, 0.8, 5.0];
+        let raw = [Iso::identity(), Iso::translation(0.5, 0.0, 0.0), Iso::translation(1.0, 0.0, 0.0), Iso::translation(6.0, 0.0, 0.0)];
+        let involved: HashSet<usize> = [1, 3].into_iter().collect();
+        let mut builder = SubmapBuilder::new(&times, &raw, &involved, 0.95);
+        for step in 0..60 {
+            let ts = step as f64 * 0.1;
+            builder.add(ts, &Iso::translation(ts * 1.25, 0.0, 0.0), &[[0.0, 0.0, 0.0]]);
+        }
+        // keyframe 1 (0.4 s): scans 0.0 ..= 1.3 s; keyframe 3 (5.0 s): 4.1 ..= 5.9 s
+        assert_eq!(builder.chunks[&1].len(), 14);
+        assert_eq!(builder.chunks[&3].len(), 19);
+        assert!(!builder.chunks.contains_key(&0));
     }
 
     #[test]
