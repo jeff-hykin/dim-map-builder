@@ -105,6 +105,8 @@ pub struct ClosureRecord {
     pub second_ts: f64,
     pub fitness: f64,
     pub rmse_m: f64,
+    /// how far the registration moved the second keyframe from where the start put it (m)
+    pub yank_m: f64,
 }
 
 pub struct Outcome {
@@ -355,7 +357,7 @@ pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], seams: &
                 let between = raw[a].inverse() * gsc_target_raw * sensor_measured * gsc_source_raw.inverse() * raw[b];
                 largest_residual = largest_residual.max(crate::graph::residual(&start[a], &start[b], &between).fixed_rows::<3>(3).norm());
                 graph.between(a, b, between, information, Some(options.stitch.icp_huber_delta));
-                closures.push(ClosureRecord { from: "gsc".into(), first_ts: gt.0, second_ts: gs.0, fitness: f64::NAN, rmse_m: f64::NAN });
+                closures.push(ClosureRecord { from: "gsc".into(), first_ts: gt.0, second_ts: gs.0, fitness: f64::NAN, rmse_m: f64::NAN, yank_m: crate::graph::residual(&start[a], &start[b], &between).fixed_rows::<3>(3).norm() });
             }
             report.notes.push(format!("{} GSC closures in the graph (largest disagreement with GSC's own solve {largest_residual:.2} m)", closures.len()));
             start
@@ -401,10 +403,11 @@ pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], seams: &
             let (Some(target), Some(source)) = (submaps.get(&first), submaps.get(&second)) else { continue };
             let guess = start_poses[first].inverse() * start_poses[second];
             let result = stitch::icp_coarse_to_fine(&source.points, target, &guess, options.stitch.icp_max_corr_m, stitch::ICP_MAX_ITERATIONS);
-            tried.push(ClosureRecord { from: "icp".into(), first_ts: times[first], second_ts: times[second], fitness: result.fitness, rmse_m: result.inlier_rmse });
+            let yank_m = (guess.inverse() * result.transform).translation.vector.norm();
+            tried.push(ClosureRecord { from: "icp".into(), first_ts: times[first], second_ts: times[second], fitness: result.fitness, rmse_m: result.inlier_rmse, yank_m });
             if result.fitness >= options.stitch.icp_fitness_min && result.inlier_rmse <= options.stitch.icp_rmse_max_m {
                 graph.between(first, second, result.transform, information, Some(options.stitch.icp_huber_delta));
-                closures.push(ClosureRecord { from: "icp".into(), first_ts: times[first], second_ts: times[second], fitness: result.fitness, rmse_m: result.inlier_rmse });
+                closures.push(ClosureRecord { from: "icp".into(), first_ts: times[first], second_ts: times[second], fitness: result.fitness, rmse_m: result.inlier_rmse, yank_m });
                 accepted += 1;
             }
         }
