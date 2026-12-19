@@ -9,7 +9,8 @@
 // a later one needs first). Fiducials only feed the tf correction, so they go with it; nothing can be corrected
 // before dimSLAM places the scans. The defaults work for most recordings: press "Generate corrected map".
 import { useEffect, useMemo, useRef, useState } from "react"
-import { api, type CloudChoice, type FrameNode, type GenerateStatus } from "../core/api.ts"
+import { api, type CloudChoice, type GenerateStatus } from "../core/api.ts"
+import { edgeFor, needsTfInputOnOpen, resolveTfGrandparent, tfRunProblem } from "../core/generate.ts"
 import { ReadOnlyAlert } from "./ReadOnlyAlert.tsx"
 import { Alert, Badge, Button, Card, Checkbox, Chip, Column, Field, Heading, Modal, NumberInput, Panel, Row, Segmented, Select, Slider, Text, TextInput } from "dimos-react"
 import { JobCard, duration } from "./JobCard.tsx"
@@ -112,26 +113,6 @@ const tidy = (value: Options) => JSON.parse(JSON.stringify(value), (_key, v) => 
 
 const when = (seconds: number | undefined) => (seconds ? new Date(seconds * 1000).toLocaleString() : "")
 
-/** The edge a correction of `sensor` would write (the server's correct::plan, for the page's live preview). */
-function edgeFor(frames: FrameNode[], sensor: string, grandparentName: string): { parent: string; grandparent: string; exists: boolean } | null {
-    const byName = new Map(frames.map((f) => [f.name, f]))
-    let at = byName.get(sensor)
-    for (let guard = 0; at && guard < frames.length; guard++) {
-        if (!at.parent) {
-            return null
-        }
-        if (at.dynamic) {
-            const parent = byName.get(at.parent)
-            if (!parent) {
-                return null
-            }
-            return parent.parent ? { parent: parent.name, grandparent: parent.parent, exists: true } : { parent: parent.name, grandparent: grandparentName || "world", exists: false }
-        }
-        at = byName.get(at.parent)
-    }
-    return null
-}
-
 /** DICT_APRILTAG_36h11 → "AprilTag 36h11", DICT_4X4_50 → "ArUco 4x4 (50)", DICT_ARUCO_ORIGINAL → "ArUco original" */
 function dictionaryLabel(name: string) {
     const april = name.match(/^DICT_APRILTAG_(\w+)$/)
@@ -152,7 +133,7 @@ function cloudLabel(cloud: CloudChoice) {
 
 /** One step: collapsed to its title and its checkbox (whether Generate runs it); open, its status, its own Run button
  * and its settings. */
-function StepCard({ step, title, included, onInclude, includeDisabled, status, children, run, running, disabled, runLabel }: {
+function StepCard({ step, title, included, onInclude, includeDisabled, status, children, run, running, disabled, runLabel, open, onOpenChange }: {
     step: string
     title: string
     included: boolean
@@ -164,9 +145,11 @@ function StepCard({ step, title, included, onInclude, includeDisabled, status, c
     running: boolean
     disabled?: boolean
     runLabel?: string
+    open?: boolean
+    onOpenChange?: (open: boolean) => void
 }) {
     return (
-        <Panel collapsible defaultOpen={false} data-step={step} title={title} actions={
+        <Panel collapsible {...(open === undefined ? { defaultOpen: false } : { open, onOpenChange })} data-step={step} title={title} actions={
             <Checkbox value={included} disabled={includeDisabled} onChange={onInclude} data-include={step} label="include" />
         }>
             <Column gap={8}>
@@ -207,6 +190,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     const [showSteps, setShowSteps] = useState(!session?.recordedMap)
     /** the steps and their settings: closed, since Generate's defaults are the usual path */
     const [detailsOpen, setDetailsOpen] = useState(false)
+    const [tfOpen, setTfOpen] = useState(false)
     const job = session?.job && session.job.kind !== "save" ? session.job : null
     const running = job?.state === "running"
     // the preview reads the tf first: past that, the step list can be read
@@ -222,7 +206,14 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
         }
         optionsFor.current = session.id
         setTagOptions(tidy({ ...fresh.tags.defaults, ...(fresh.tags.record?.options ?? {}) }))
-        setTfOptions(tidy({ ...fresh.tf.defaults, ...(fresh.tf.record?.options ?? {}), cloudStream: fresh.tf.record?.options?.cloudStream || fresh.tf.analysis.defaultCloud || "" }))
+        const savedGrandparent = fresh.tf.record?.options?.grandparent || undefined
+        const initialTf = tidy({
+            ...fresh.tf.defaults,
+            ...(fresh.tf.record?.options ?? {}),
+            cloudStream: fresh.tf.record?.options?.cloudStream || fresh.tf.analysis.defaultCloud || "",
+            grandparent: savedGrandparent,
+        })
+        setTfOptions(initialTf)
         const global = tidy({ ...fresh.globalMap.defaults })
         global.rrd = { ...global.rrd, streams: fresh.globalMap.rrdStreams }
         if (session.buildOptions) {
@@ -231,6 +222,23 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
         setGlobalOptions(global)
         setPremapOptions(tidy({ ...fresh.premap.defaults, ...(fresh.premap.record?.options ?? {}) }))
         setColorOptions(tidy({ ...fresh.colors.defaults, ...(fresh.colors.record?.options ?? {}) }))
+        const initialCloud = fresh.tf.analysis.clouds.find((c) => c.stream === initialTf.cloudStream)
+        if (
+            needsTfInputOnOpen({
+                useCorrectedTf: !!global.useCorrectedTf,
+                tfCorrected: fresh.tf.corrected,
+                odometryNeeded: fresh.odometry.needed,
+                cloud: initialCloud,
+                sensorFrame: initialTf.sensorFrame ?? "",
+                frames: fresh.tf.analysis.frames,
+                grandparent: initialTf.grandparent,
+            })
+        ) {
+            if (!session.recordedMap) {
+                setDetailsOpen(true)
+            }
+            setTfOpen(true)
+        }
     }
     const load = () =>
         session &&
@@ -320,7 +328,16 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
     const runOdometry = () => run(api.generateOdometry(session.id))
     const runTags = (estimateOdometry = false) => run(api.generateTags(session.id, { ...(tagOptions ?? {}), estimateOdometry }))
     // the correction gates the tags the way step 1 does
-    const tfRequest = () => ({ ...tfOptions, useTags: withTags, gates: tagOptions?.gates, sensorFrame: cloud?.isRoot ? tfOptions?.sensorFrame : "", tags: tagOptions })
+    const tfRequest = () => ({
+        ...tfOptions,
+        grandparent: resolveTfGrandparent(edge, tfOptions?.grandparent),
+        useTags: withTags,
+        gates: tagOptions?.gates,
+        sensorFrame: cloud?.isRoot ? tfOptions?.sensorFrame : "",
+        tags: tagOptions,
+    })
+    const tfProblem = ready ? tfRunProblem({ cloud, sensor, edge, withOdometry }) : null
+    const tfWillRun = withTf && (!includeGlobal || !status?.tf.corrected)
     const runTf = () => run(api.generateTf(session.id, { ...tfRequest(), estimateOdometry: withOdometry }))
     const runGlobal = () => {
         if (built && confirming !== "generate") {
@@ -414,10 +431,14 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                     : (
                         <Row grow justify="space-between" wrap>
                             <Text small muted>
-                                {built && session.build ? `current: ${session.totalVoxels.toLocaleString()} voxels at ${(session.build.voxelSize * 100).toFixed(0)} cm, built in ${duration(session.build.seconds)}` : ""}
+                                {tfWillRun && tfProblem
+                                    ? tfProblem
+                                    : built && session.build
+                                        ? `current: ${session.totalVoxels.toLocaleString()} voxels at ${(session.build.voxelSize * 100).toFixed(0)} cm, built in ${duration(session.build.seconds)}`
+                                        : ""}
                             </Text>
                             {stepsShown && (
-                                <Button variant={recorded ? undefined : "primary"} disabled={running || !ready || nothingChecked || !session.writable} data-action="build" onClick={generate}>
+                                <Button variant={recorded ? undefined : "primary"} disabled={running || !ready || nothingChecked || !session.writable || (tfWillRun && Boolean(tfProblem))} data-action="build" onClick={generate}>
                                     {includeGlobal ? `${built ? "Regenerate" : "Generate"} ${withTf ? "corrected map" : "map"}${built ? "…" : ""}` : "Run the checked steps"}
                                 </Button>
                             )}
@@ -581,7 +602,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                             </Column>
                         </StepCard>
 
-                        <StepCard step="tf" title="Loop closure" included={withTf} onInclude={includeTf} status={tfStatus} running={running} disabled={!cloud || (cloud.isRoot && !tfOptions.sensorFrame) || (!edge && !withOdometry)} run={runTf}>
+                        <StepCard step="tf" title="Loop closure" included={withTf} onInclude={includeTf} open={tfOpen} onOpenChange={setTfOpen} status={tfStatus} running={running} disabled={Boolean(tfProblem)} run={runTf}>
                             {status.tf.planProblem && !cloud && <Alert tone="warn" title="Nothing to correct yet.">{status.tf.planProblem}</Alert>}
                             <Text small muted>
                                 {withTags ? (status.tags.raw > 0 ? "With the fiducials." : "With the fiducials (Add april tags runs first: the recording has none yet).") : status.tags.problem ? "No fiducials here: no camera intrinsics." : "Without fiducials (check Add april tags to use them)."}
@@ -592,7 +613,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                             </Field>
                             {cloud?.isRoot && (
                                 <Alert tone="warn" title={`${cloud.stream} is in ${cloud.frame}, the root of its tree.`} data-root-warning>
-                                    Its points are already placed, so the correction needs the sensor's own frame to move them back into first. Which frame is the sensor?
+                                    Its points are already placed, so the correction needs the sensor's own frame to move them back into first (or uncheck Loop closure to build directly in {cloud.frame}). Which frame is the sensor?
                                     <Row style={{ marginTop: 6 }}>
                                         <Select size="sm" value={tfOptions.sensorFrame ?? ""} onChange={(sensorFrame: string) => setTf({ sensorFrame })} data-option="sensorFrame"
                                             options={[["", "pick the sensor frame…"], ...sensorChoices.map((f) => [f.name, `${f.name}${f.dynamic ? " (moving)" : ""}`])]} />
@@ -601,10 +622,26 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                             )}
                             {edge
                                 ? (
-                                    <Row wrap gap={8}>
-                                        <Text small>writes <b>{edge.grandparent} → {edge.parent}</b>{edge.exists ? " (replacing the one there)" : " (a new root above it)"}</Text>
-                                        {!edge.exists && <TextInput size="sm" value={tfOptions.grandparent || "world"} onChange={(grandparent: string) => setTf({ grandparent })} data-option="grandparent" style={{ width: 120 }} />}
-                                    </Row>
+                                    <>
+                                        <Row wrap gap={8}>
+                                            <Text small>writes <b>{edge.grandparent} → {edge.parent}</b>{edge.exists ? " (replacing the one there)" : " (a new root above it)"}</Text>
+                                            {!edge.exists && (
+                                                <TextInput
+                                                    size="sm"
+                                                    value={tfOptions.grandparent ?? edge.defaultGrandparent}
+                                                    placeholder={edge.defaultGrandparent}
+                                                    onChange={(grandparent: string) => setTf({ grandparent })}
+                                                    data-option="grandparent"
+                                                    style={{ width: 150 }}
+                                                />
+                                            )}
+                                        </Row>
+                                        {edge.collides && (
+                                            <Text small tone="danger" data-grandparent-collision>
+                                                {`${edge.grandparent} is already in ${edge.parent}'s tree: pick another name for the frame above ${edge.parent}.`}
+                                            </Text>
+                                        )}
+                                    </>
                                 )
                                 : sensor && (odometryNeeded
                                     ? <Text small tone={withOdometry ? undefined : "danger"} data-needs-odometry>Nothing moves {sensor} yet: every edge above it is static. {withOdometry ? "dimSLAM estimates its odometry first." : "Check Estimate odometry (dimSLAM) to place its scans."}</Text>
