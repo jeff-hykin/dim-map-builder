@@ -445,8 +445,10 @@ provides:
                 description: >-
                     Step 2, a corrected tf tree, in the background: loop closure over the trajectory of a point
                     cloud's sensor, written into the recording's tf as the edge above the odometry (grandparent →
-                    parent, e.g. world → odom; replaced if it's there). quality fast = the app's loop closure, high
-                    = icp_stitch (ICP stitching). useTags adds AprilTag landmarks (runs step 1 first when the
+                    parent, e.g. world → odom; replaced if it's there). quality pipeline (default) = AprilTag PGO
+                    when a tag is seen again tagRevisitGapS (60) s after it was left, else GSC, then icp_stitch's ICP
+                    stitching from that start, all in process (the report's start and startReason say which and why);
+                    fast = the app's loop closure; high = the icp_stitch tool. useTags adds AprilTag landmarks (runs step 1 first when the
                     recording has no raw_april_tags). Options: cloudStream, sensorFrame (for a cloud in its tree's
                     root frame), grandparent (name when there's none, default world), useTags, excludeTags, quality,
                     stitch {closureSpacing, icpRadiusM, icpMinDtS, ...}, rateHz.

@@ -59,6 +59,8 @@ impl<'a> Share<'a> {
 const TAGS_WEIGHTS: [f64; 2] = [0.02, 0.98];
 const FAST_WEIGHTS: [f64; 2] = [0.85, 0.15];
 const HIGH_WEIGHTS: [f64; 4] = [0.3, 0.05, 0.55, 0.1];
+// the pipeline's stages: the start (GSC reads every scan), the ICP refinement, the solve
+const PIPELINE_WEIGHTS: [f64; 3] = [0.6, 0.35, 0.05];
 const BUILD_WEIGHTS: [f64; 4] = [0.02, 0.43, 0.5, 0.05];
 const BUILD_WEIGHTS_NO_LOOPS: [f64; 3] = [0.03, 0.9, 0.07];
 
@@ -227,6 +229,11 @@ pub fn run_tf(data_dir: &Path, path: &Path, map: &str, options: &CorrectOptions,
     let tag_data = if options.use_tags { tags::read(&recording, tags::RAW_STREAM)? } else { None };
     let tags_view = tag_data.as_ref().map(|(list, frame)| (list.as_slice(), frame.as_str()));
     let (keyframes, mut report) = match options.quality {
+        Quality::Pipeline => {
+            let share = share.part(0.0, 0.97, &PIPELINE_WEIGHTS);
+            let outcome = mapping::loop_closure::correct_recording(&recording, &tree, &plan, options, tags_view, &mut |p| share.send(p), cancel)?;
+            (outcome.keyframes, outcome.report)
+        }
         Quality::Fast => {
             let share = share.part(0.0, 0.97, &FAST_WEIGHTS);
             let (keyframes, _, report) = correct::solve_fast(&recording, &tree, &plan, options, tags_view, &mut |p| share.send(p), cancel)?;

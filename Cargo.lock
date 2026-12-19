@@ -3340,6 +3340,7 @@ dependencies = [
  "dimos-recording",
  "dimos-scan-context",
  "dimos-voxel-ray-tracing",
+ "faer",
  "kiddo",
  "kornia-apriltag",
  "kornia-image",

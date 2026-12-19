@@ -537,10 +537,13 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                             )}
                             <Field inline label="quality">
                                 <Segmented size="sm" value={tfOptions.quality} onChange={(quality: string) => setTf({ quality })} data-option="quality"
-                                    items={[{ value: "fast", label: "Faster (loop closure)" }, { value: "high", label: "Higher quality (ICP stitching)", disabled: !status.tf.highQuality }]} />
+                                    items={[{ value: "pipeline", label: "Tags or GSC, then ICP stitching" }, { value: "fast", label: "Faster (loop closure)" }, { value: "high", label: "icp_stitch tool", disabled: !status.tf.highQuality }]} />
                             </Field>
-                            <Panel collapsible defaultOpen={false} title={`Advanced · ${tfOptions.quality === "high" ? "ICP stitching" : "loop closure"}, odometry noise`} data-advanced="tf">
-                                {tfOptions.quality === "high"
+                            {(tfOptions.quality ?? "pipeline") === "pipeline" && (
+                                <Text small muted>Starts from the AprilTags when one is seen again after it was left (at least {tfOptions.tagRevisitGapS ?? 60} s later), otherwise from GSC's loop closure; then ICP stitching between revisited places refines it.</Text>
+                            )}
+                            <Panel collapsible defaultOpen={false} title={`Advanced · ${tfOptions.quality === "fast" ? "loop closure" : "ICP stitching"}, odometry noise`} data-advanced="tf">
+                                {tfOptions.quality !== "fast"
                                     ? <>
                                         <Heading level={3}>ICP stitching (icp_stitch)</Heading>
                                         <Fields group={tfOptions.stitch} onChange={group(setTf, tfOptions, "stitch")} />
@@ -550,7 +553,7 @@ export function GenerateModal({ context, onClose }: { context: Context; onClose:
                                         <Fields group={tfOptions.pgo} onChange={group(setTf, tfOptions, "pgo")} only={["loop_search_radius", "loop_time_thresh", "loop_score_thresh", "loop_submap_half_range", "submap_resolution", "min_loop_detect_duration", "max_icp_iterations", "max_icp_correspondence_dist", "loop_rot_var"]} />
                                     </>}
                                 <Heading level={3}>Pose graph</Heading>
-                                <Fields group={tfOptions} onChange={setTf} only={["keyframeTranslationM", "keyframeRotationDeg", "every", "tfTolerance", "rateHz"]} />
+                                <Fields group={tfOptions} onChange={setTf} only={["keyframeTranslationM", "keyframeRotationDeg", "tagRevisitGapS", "every", "tfTolerance", "rateHz"]} />
                                 <Fields group={tfOptions.odometry} onChange={group(setTf, tfOptions, "odometry")} />
                             </Panel>
                         </StepCard>

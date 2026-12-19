@@ -109,7 +109,9 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
     /** a press on the view, and a pan in progress (refs: a re-render mid-drag mustn't lose them) */
     const press = useRef<{ x: number; y: number } | null>(null)
     const panning = useRef<{ x: number; y: number; cx: number; cy: number } | null>(null)
-    const dragVertex = useRef<{ id: string; index: number; polygon: [number, number][] } | null>(null)
+    const dragVertex = useRef<{ id: string; index: number; polygon: [number, number][]; was: [number, number][] } | null>(null)
+    // a dropped corner drag: drawn until the session's polygon is replaced (the save lands), so it doesn't snap back
+    const droppedVertex = useRef<{ id: string; polygon: [number, number][]; was: [number, number][] } | null>(null)
     // a named point being put down: where it stands, and where the drag points it (its heading)
     const placing = useRef<{ from: [number, number]; to: [number, number] } | null>(null)
     /** the pointer pressing (the mouse, or the first finger) and what its press does */
@@ -412,7 +414,8 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
         }
         for (const prism of prisms) {
             const selected = selectedPrism?.id === prism.id
-            const corners = dragVertex.current?.id === prism.id ? dragVertex.current.polygon : prism.polygon
+            const dropped = droppedVertex.current
+            const corners = dragVertex.current?.id === prism.id ? dragVertex.current.polygon : dropped?.id === prism.id && dropped.was === prism.polygon ? dropped.polygon : prism.polygon
             outline(corners, selected ? SELECTED_COLOR : zoneColor(prism.kind), true, `${prism.label} · ${prism.kind} · ${prism.height.toFixed(2)} m`, prism.kind === "keep-in")
             // a node on every corner: drag one to move it (with the select or the zones tool)
             if (!minimap) {
@@ -704,7 +707,7 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
                         return Math.hypot(sx - x, sy - y) < reach
                     })
                     if (hit >= 0) {
-                        dragVertex.current = { id: prism.id, index: hit, polygon: prism.polygon.map((c) => [...c] as [number, number]) }
+                        dragVertex.current = { id: prism.id, index: hit, polygon: prism.polygon.map((c) => [...c] as [number, number]), was: prism.polygon }
                         if (selectedPrism?.id !== prism.id) {
                             scene.select({ kind: "prism", id: prism.id })
                         }
@@ -811,7 +814,14 @@ export function View2D({ context, kind, aligning = false }: { context: Context; 
                 const done = dragVertex.current
                 dragVertex.current = null
                 if (moved > 2) {
-                    run(api.patch(session.id, done.id, { polygon: done.polygon }))
+                    const dropped = { id: done.id, polygon: done.polygon, was: done.was }
+                    droppedVertex.current = dropped
+                    run(api.patch(session.id, done.id, { polygon: done.polygon })).then((ok) => {
+                        if (ok === undefined && droppedVertex.current === dropped) {
+                            droppedVertex.current = null
+                            redraw((n) => n + 1)
+                        }
+                    })
                 }
                 redraw((n) => n + 1)
                 return

@@ -39,7 +39,8 @@
    "maxLinearSpeedMps": 0.5,
    "maxAngularSpeedDps": 50.0
   },
-  "quality": "fast",
+  "tagRevisitGapS": 60,
+  "quality": "pipeline",
   "keyframeTranslationM": 0.5,
   "keyframeRotationDeg": 10.0,
   "odometry": {

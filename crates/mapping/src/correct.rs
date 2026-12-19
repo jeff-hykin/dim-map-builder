@@ -35,8 +35,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Quality {
-    /// the app's loop closure, no ICP stitching
+    /// the loop-closure pipeline (loop_closure.rs): AprilTag PGO when a tag is revisited, else GSC, then icp_stitch's
+    /// ICP refinement, all in process
     #[default]
+    Pipeline,
+    /// the app's loop closure, no ICP stitching
     Fast,
     /// icp_stitch: ICP stitching between revisited submaps
     High,
@@ -122,6 +125,8 @@ pub struct CorrectOptions {
     pub use_tags: bool,
     pub exclude_tags: Vec<i64>,
     pub gates: GlimpseGates,
+    /// the pipeline starts from the tags when one is seen again at least this long (s) after it was left
+    pub tag_revisit_gap_s: f64,
     pub quality: Quality,
     /// keyframe every (m) / (°)
     pub keyframe_translation_m: f64,
@@ -146,7 +151,8 @@ impl Default for CorrectOptions {
             use_tags: true,
             exclude_tags: Vec::new(),
             gates: GlimpseGates::default(),
-            quality: Quality::Fast,
+            tag_revisit_gap_s: 60.0,
+            quality: Quality::Pipeline,
             keyframe_translation_m: 0.5,
             keyframe_rotation_deg: 10.0,
             odometry: OdometryNoise::default(),
@@ -335,6 +341,13 @@ pub struct SolveReport {
     /// mean spread (m) of each revisited tag's world position over its visits: raw odometry, then corrected
     pub tag_spread_raw: Option<f64>,
     pub tag_spread_corrected: Option<f64>,
+    /// the pipeline's start (AprilTag PGO or GSC) and why it was picked
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<crate::loop_closure::StartKind>,
+    pub start_reason: String,
+    /// the ICP refinement's revisit candidates, and the pairs registered after thinning
+    pub icp_candidates: usize,
+    pub icp_pairs: usize,
     pub notes: Vec<String>,
 }
 

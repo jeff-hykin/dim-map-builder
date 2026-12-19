@@ -4,6 +4,7 @@
 //! solved by block-Jacobi preconditioned conjugate gradients, as in `pgo.rs`; Jacobians are numeric.
 use crate::tf::Iso;
 use nalgebra::{DVector, Matrix6, Translation3, UnitQuaternion, Vector3, Vector6};
+use std::collections::BTreeMap;
 
 pub struct Between {
     pub i: usize,
@@ -190,6 +191,120 @@ impl Graph {
                 lambda *= 10.0;
                 if lambda > 1e10 {
                     break;
+                }
+            }
+        }
+        self.values = poses;
+        cost
+    }
+
+    /// The linearized system at `poses` (variable 0 held fixed): the 6x6 blocks of JᵀWJ keyed (row ≤ col) and JᵀWr.
+    fn linearize(&self, poses: &[Iso]) -> (BTreeMap<(usize, usize), Matrix6<f64>>, DVector<f64>) {
+        let mut blocks: BTreeMap<(usize, usize), Matrix6<f64>> = BTreeMap::new();
+        let mut gradient = DVector::<f64>::zeros(6 * poses.len());
+        for factor in &self.factors {
+            let (xi, xj) = (&poses[factor.i], &poses[factor.j]);
+            let r = residual(xi, xj, &factor.measured);
+            let h = 1e-6;
+            let mut ji = Matrix6::<f64>::zeros();
+            let mut jj = Matrix6::<f64>::zeros();
+            for k in 0..6 {
+                let mut delta = [0.0; 6];
+                delta[k] = h;
+                ji.set_column(k, &((residual(&retract(xi, &delta), xj, &factor.measured) - r) / h));
+                jj.set_column(k, &((residual(xi, &retract(xj, &delta), &factor.measured) - r) / h));
+            }
+            let w = factor.information * Self::weight(factor, &r);
+            *blocks.entry((factor.i, factor.i)).or_insert_with(Matrix6::zeros) += ji.transpose() * w * ji;
+            *blocks.entry((factor.j, factor.j)).or_insert_with(Matrix6::zeros) += jj.transpose() * w * jj;
+            if factor.i != factor.j {
+                let (low, high, block) = if factor.i < factor.j { (factor.i, factor.j, ji.transpose() * w * jj) } else { (factor.j, factor.i, jj.transpose() * w * ji) };
+                *blocks.entry((low, high)).or_insert_with(Matrix6::zeros) += block;
+            }
+            let (gi, gj) = (ji.transpose() * w * r, jj.transpose() * w * r);
+            for k in 0..6 {
+                gradient[6 * factor.i + k] += gi[k];
+                gradient[6 * factor.j + k] += gj[k];
+            }
+        }
+        (blocks, gradient)
+    }
+
+    /// Levenberg–Marquardt as gtsam's batch optimizer runs it: each step an exact solve of the damped normal equations
+    /// (sparse Cholesky, faer), λ·diag(H) damping, λ ×10 on a rejected step and ÷10 on an accepted one, stopping at
+    /// gtsam's default relative error tolerance (1e-5). Variable 0 is held fixed. Returns the final cost.
+    pub fn optimize_sparse(&mut self, iterations: usize, cancelled: &dyn Fn() -> bool) -> f64 {
+        use faer::linalg::solvers::SolveCore;
+        use faer::sparse::{SparseColMat, Triplet};
+        const RELATIVE_ERROR_TOLERANCE: f64 = 1e-5;
+        let n = self.values.len();
+        if n < 2 || self.factors.is_empty() {
+            return self.cost(&self.values);
+        }
+        let mut poses = self.values.clone();
+        let mut lambda = 1e-5;
+        let mut cost = self.cost(&poses);
+        let size = 6 * (n - 1);
+        'outer: for _ in 0..iterations {
+            if cancelled() {
+                break;
+            }
+            let (blocks, gradient) = self.linearize(&poses);
+            loop {
+                let mut triplets = Vec::with_capacity(blocks.len() * 36);
+                for ((i, j), block) in &blocks {
+                    if *i == 0 || *j == 0 {
+                        continue;
+                    }
+                    let (bi, bj) = (6 * (i - 1), 6 * (j - 1));
+                    for r in 0..6 {
+                        for c in 0..6 {
+                            let mut value = block[(r, c)];
+                            if i == j && r == c {
+                                value += lambda * value.max(1e-6);
+                            }
+                            // the lower triangle, which sp_cholesky(Lower) reads
+                            if i == j {
+                                if r >= c {
+                                    triplets.push(Triplet::new(bi + r, bj + c, value));
+                                }
+                            } else {
+                                triplets.push(Triplet::new(bj + c, bi + r, value));
+                            }
+                        }
+                    }
+                }
+                let Ok(matrix) = SparseColMat::<usize, f64>::try_new_from_triplets(size, size, &triplets) else { break 'outer };
+                let step = match matrix.sp_cholesky(faer::Side::Lower) {
+                    Ok(llt) => {
+                        let mut rhs = faer::Mat::<f64>::from_fn(size, 1, |row, _| -gradient[6 + row]);
+                        llt.solve_in_place_with_conj(faer::Conj::No, rhs.as_mut());
+                        Some(rhs)
+                    }
+                    Err(_) => None,
+                };
+                let accepted = step.and_then(|step| {
+                    let candidate: Vec<Iso> = poses.iter().enumerate().map(|(index, pose)| if index == 0 { *pose } else { retract(pose, &(0..6).map(|k| step[(6 * (index - 1) + k, 0)]).collect::<Vec<_>>()) }).collect();
+                    let candidate_cost = self.cost(&candidate);
+                    (candidate_cost < cost).then_some((candidate, candidate_cost))
+                });
+                match accepted {
+                    Some((candidate, candidate_cost)) => {
+                        let improvement = (cost - candidate_cost) / cost.max(1e-30);
+                        poses = candidate;
+                        cost = candidate_cost;
+                        lambda = (lambda / 10.0).max(1e-12);
+                        if improvement < RELATIVE_ERROR_TOLERANCE {
+                            break 'outer;
+                        }
+                        break;
+                    }
+                    None => {
+                        lambda *= 10.0;
+                        if lambda > 1e10 {
+                            break 'outer;
+                        }
+                    }
                 }
             }
         }
