@@ -488,7 +488,7 @@ provides:
                                         description: ''
                                     quality:
                                         type: string
-                                        description: fast | high
+                                        description: pipeline (default) | fast | high
                                     stitch:
                                         type: object
                                     estimateOdometry:
