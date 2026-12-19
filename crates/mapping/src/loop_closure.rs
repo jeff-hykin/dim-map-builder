@@ -226,7 +226,10 @@ fn nearest(times: &[f64], ts: f64) -> usize {
 }
 
 /// The pipeline. `glimpses` may be empty (no camera, tags off). Progress stages: start, refinement, solve.
-pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], options: &CorrectOptions, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<Outcome> {
+/// `seams`: times where the odometry is not one continuous estimate (an estimator restarted after a data gap and
+/// joined to the one before by registration, not by integration). The graph's link across a seam is weighted as a
+/// registration (icp_stitch's ICP closure noise, Huber), not as odometry, so the loops can move it.
+pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], seams: &[f64], options: &CorrectOptions, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<Outcome> {
     let stage = |name: &str, index: usize, done: u64, total: u64, note: String| Progress { overall: None, stage: name.into(), stage_index: index, stage_count: 3, done, total, note };
     let usable = usable_glimpses(glimpses, options);
     let start = choose_start(&usable, options.tag_revisit_gap_s);
@@ -283,8 +286,19 @@ pub fn close_loops(scans: &mut dyn ScanSource, glimpses: &[TagGlimpse], options:
     }
     let noise = &options.odometry;
     let odometry = diagonal([noise.roll_pitch_var, noise.roll_pitch_var, noise.yaw_var, noise.xy_var, noise.xy_var, noise.z_var]);
+    let seam_information = closure_information(options);
+    let mut seams_in_graph = 0;
     for k in 1..raw.len() {
-        graph.between(k - 1, k, raw[k - 1].inverse() * raw[k], odometry, None);
+        let across_seam = seams.iter().any(|t| *t > times[k - 1] && *t <= times[k]);
+        if across_seam {
+            seams_in_graph += 1;
+            graph.between(k - 1, k, raw[k - 1].inverse() * raw[k], seam_information, Some(options.stitch.icp_huber_delta));
+        } else {
+            graph.between(k - 1, k, raw[k - 1].inverse() * raw[k], odometry, None);
+        }
+    }
+    if !seams.is_empty() {
+        report.notes.push(format!("{seams_in_graph} odometry seam(s) linked as registrations, not odometry"));
     }
     let mut closures = Vec::new();
     let mut placed_glimpses = Vec::new();
@@ -476,7 +490,7 @@ pub fn correct_recording(recording: &dimos_recording::Recording, tree: &crate::t
         }
     }
     let mut scans = RecordingScans { recording, tree, plan, options, cancel };
-    let mut outcome = close_loops(&mut scans, &glimpses, options, progress, cancel)?;
+    let mut outcome = close_loops(&mut scans, &glimpses, &[], options, progress, cancel)?;
     if unplaced > 0 {
         outcome.report.notes.push(format!("{unplaced} tag glimpses couldn't be placed (no tf from the camera to {})", plan.sensor_frame));
     }
@@ -655,7 +669,7 @@ mod tests {
         let (truth, odometry, scans) = drifting_walk();
         let end_error_before = (odometry.last().unwrap().1.translation.vector - truth.last().unwrap().1.translation.vector).norm();
         let mut source = Synthetic { scans };
-        let outcome = close_loops(&mut source, &[], &CorrectOptions::default(), &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let outcome = close_loops(&mut source, &[], &[], &CorrectOptions::default(), &mut |_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(outcome.start.kind, StartKind::Gsc, "{:?}", outcome.start);
         assert!(outcome.report.notes.iter().any(|n| n.starts_with("GSC: ")), "{:?}", outcome.report.notes);
         let worst = worst_error(&outcome.keyframes, &truth);
@@ -685,7 +699,7 @@ mod tests {
         // the gates' view angle reads the synthetic tag pose; this test is about the pipeline, not the gates
         options.gates = crate::apriltag::GlimpseGates { max_view_angle_deg: 90.0, max_distance_m: 10.0, ..Default::default() };
         let mut source = Synthetic { scans };
-        let outcome = close_loops(&mut source, &glimpses, &options, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let outcome = close_loops(&mut source, &glimpses, &[], &options, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(outcome.start.kind, StartKind::Tags, "{:?}", outcome.start);
         assert!(outcome.report.tag_factors > 2);
         assert!(outcome.closures.iter().any(|c| c.from == "icp"), "{:?}", outcome.report.notes);
