@@ -93,8 +93,13 @@ if (import.meta.main) {
                 await Deno.copyFile(at(`${dir}/${file}`), `${copy}/${file}`)
             }
             if (!await succeeds("deno", ["install", "--frozen", ...args], copy)) {
+                const [lock, json, where] = dir === "."
+                    ? ["deno.lock", "deno.json", ""]
+                    : [`${dir}/deno.lock`, `${dir}/deno.json`, ` in ${dir}/`]
                 problems.push(
-                    `${dir}/deno.lock is out of date with ${dir}/deno.json (\`deno install --frozen\` failed): run \`deno install\` in ${dir}/ and commit deno.lock`,
+                    `${lock} is out of date with ${json} (\`deno install --frozen\` failed): run \`${
+                        ["deno install", ...args].join(" ")
+                    }\`${where} and commit ${lock}`,
                 )
             }
         } finally {
