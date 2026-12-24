@@ -2,7 +2,10 @@
 // system) and its dimos-react prefetch (frontendEsm, one for all). Each is blanked, built, and set to the hash nix reports.
 // Run after changing frontend/deno.json, deno.lock or the dimos-react tag; other systems' frontendModules hashes are
 // refreshed the same way on a machine of that system (CI's ubuntu runner is x86_64-linux).
+// Each one's inputs then go in nix_hash_inputs.json, which `deno task check-locks` compares with the files.
 //   deno task update-hashes
+import { recordInputs } from "./check_locks.ts"
+
 const flake = new URL("../flake.nix", import.meta.url)
 const system = new TextDecoder().decode(
     (await new Deno.Command("nix", { args: ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"] })
@@ -46,6 +49,7 @@ for (const [attr, pattern] of targets) {
     const old = setHash(pattern, "")
     const got = await gotHash(attr)
     setHash(pattern, got ?? old)
+    await recordInputs(attr)
     console.log(
         `${attr} (${attr === "frontendModules" ? system : "every system"}): ${
             got && got !== old ? `${old || "(none)"} -> ${got}` : "unchanged"

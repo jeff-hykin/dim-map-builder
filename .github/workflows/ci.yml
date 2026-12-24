@@ -23,6 +23,11 @@ jobs:
                   extra_nix_config: |
                       extra-substituters = https://pub-18ed8210d82a4563a7e7269c4ce48a1c.r2.dev https://dimos-desktop.cachix.org
                       extra-trusted-public-keys = dimos-nix-cache-1:f6JE9qRFzxGAbwEYBxRkB7LsSYvIVv9BXfhsRm0kqPk= dimos-desktop.cachix.org-1:A4P35aGJGmCan92LWyamtSFXMqaVE+VRFYnrJ8QMTeQ=
+            # a stale lock or fixed-output hash fails here in seconds, not minutes into the nix build
+            - uses: denoland/setup-deno@v2
+              with:
+                  deno-version: v2.6.10
+            - run: deno task check-locks
             - run: nix build .#dimosApp -L
             # with the cross input only: also builds the cross builds dimos.yaml's nix.cache lists for this runner's system (a fallback, never required) (--no-link: ./result stays the native build); on a push to the default branch or a tag, pushes each and fails unless it's in the cache
             - run: |

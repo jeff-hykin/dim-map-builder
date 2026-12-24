@@ -6,7 +6,8 @@
         "test": "cargo test --workspace && cd frontend && deno task typecheck && deno task test",
         "check": "deno task check-endpoints",
         "check-endpoints": "deno run -A scripts/check_endpoints.ts",
-        "update-hashes": "deno run -A scripts/update_hashes.ts"
+        "update-hashes": "deno run -A scripts/update_hashes.ts",
+        "check-locks": "deno run -A scripts/check_locks.ts"
     },
     "fmt": {
         "indentWidth": 4,
